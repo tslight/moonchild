@@ -1,7 +1,7 @@
 static const int barwidth          = 48; /* bar width, logical px */
 static const int barpad            = 8; /* bar padding, logical px */
-static const char *barfonts[]      = { "monospace:size=10:weight=bold" };
-static const char *fonts[]         = { "monospace:size=10" }; /* alt-tab switcher */
+static const char *barfonts[]      = { "monospace:size=11:weight=bold" };
+static const char *fonts[]         = { "monospace:size=11:weight=bold" }; /* alt-tab switcher */
 static const uint32_t barbg        = 0x000000ff;
 static const uint32_t barfg        = 0xbbbbbbff;
 static const uint32_t statusfg     = 0xffffffff; /* clock, battery */
@@ -39,15 +39,16 @@ static const char *autostart[]     = { "wl-paste --watch cliphist store", NULL }
 #define SHCMD(cmd) { .v = (const char *[]){ "/bin/sh", "-c", cmd, NULL } }
 #define SHOT(cmd) SHCMD("d=${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots; mkdir -p \"$d\"; " \
 	"f=\"$d/$(date +%F-%H%M%S).png\"; " cmd " \"$f\" && wl-copy -t image/png <\"$f\"")
-#define MENUARGS "-i -f 'monospace bold 10' -N 000000 -n bbbbbb -M 7c3aed -m ffffff -S 7c3aed -s ffffff"
+#define MENUARGS "-i -f 'monospace bold 13' -N 000000 -n bbbbbb -M 7c3aed -m ffffff -S 7c3aed -s ffffff"
 #define WS(KEY, N) \
 	{ MODKEY,      KEY, view, { .i = N } }, \
 	{ MODKEY|CTRL, KEY, tag,  { .i = N } }
 
 /* focusorspawn: first element is the app_id to match, the rest is argv */
-static const char *term[]    = { "foot",    "foot",    NULL };
-static const char *emacs[]   = { "emacs",   "emacs",   NULL };
-static const char *firefox[] = { "firefox", "firefox", NULL };
+static const char *termcmd[] = { "foot",    "foot",    NULL };
+static const char *editcmd[] = { "emacs",   "emacs",   NULL };
+static const char *wwwcmd[]  = { "firefox", "firefox", NULL };
+
 static const char *lockcmd[] = { "waylock", "-init-color", "0x000000",
 	"-input-color", "0x7c3aed", "-fail-color", "0xcc0000", NULL };
 
@@ -68,12 +69,12 @@ static const Key keys[] = {
 	{ MODKEY|ALT,    XKB_KEY_l,                 spawn,         { .v = lockcmd } },
 	{ MODKEY,        XKB_KEY_q,                 killclient,    { 0 } },
 	{ MODKEY,        XKB_KEY_f,                 togglefullscreen, { 0 } },
-	{ MODKEY,        XKB_KEY_t,                 focusorspawn,  { .v = term } },
-	{ MODKEY,        XKB_KEY_e,                 focusorspawn,  { .v = emacs } },
-	{ MODKEY,        XKB_KEY_w,                 focusorspawn,  { .v = firefox } },
-	{ MODKEY|CTRL,   XKB_KEY_t,                 spawn,         { .v = term + 1 } },
-	{ MODKEY|CTRL,   XKB_KEY_e,                 spawn,         SHCMD("emacsclient -a '' -c -n") },
-	{ MODKEY|CTRL,   XKB_KEY_w,                 spawn,         { .v = firefox + 1 } },
+	{ MODKEY,        XKB_KEY_t,                 focusorspawn,  { .v = termcmd } },
+	{ MODKEY,        XKB_KEY_e,                 focusorspawn,  { .v = editcmd } },
+	{ MODKEY,        XKB_KEY_w,                 focusorspawn,  { .v = wwwcmd } },
+	{ MODKEY|CTRL,   XKB_KEY_t,                 spawn,         { .v = termcmd + 1 } },
+	{ MODKEY|CTRL,   XKB_KEY_e,                 spawn,         { .v = editcmd + 1 } },
+	{ MODKEY|CTRL,   XKB_KEY_w,                 spawn,         { .v = wwwcmd + 1 } },
 	{ MODKEY|SHIFT,  XKB_KEY_p,                 displayoff,    { 0 } },
 	{ MODKEY|SHIFT,  XKB_KEY_3,                 spawn,         SHOT("grim") },
 	{ MODKEY|SHIFT,  XKB_KEY_4,                 spawn,         SHOT("g=$(slurp) && grim -g \"$g\"") },

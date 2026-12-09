@@ -1415,6 +1415,7 @@ drawbar(Monitor *m)
 	float s = m->output->scale;
 	int bw = (int)ceilf(barwidth * s), bh = (int)ceilf(m->m.height * s);
 	int pad = (int)(barpad * s), y, bottom, i, occupied[LENGTH(wsnames)] = { 0 };
+	int isz = bw - 2 * pad, th = isz + pad / 2, gap = pad / 2, ntasks = 0, span;
 	char clk[LENGTH(clockfmt)][32] = { { 0 } }, lb[4];
 	uint64_t hash = 0xcbf29ce484222325ULL;
 	time_t now = time(NULL);
@@ -1434,8 +1435,10 @@ drawbar(Monitor *m)
 		occupied[c->ws] = 1;
 		if (c->ws == m->ws && c->xdg->app_id)
 			hash = fnv(hash, c->xdg->app_id, strlen(c->xdg->app_id) + 1);
-		if (c->ws == m->ws)
+		if (c->ws == m->ws) {
 			hash = fnv(hash, &c, sizeof(c));
+			ntasks++;
+		}
 	}
 	hash = fnv(hash, occupied, sizeof(occupied));
 	hash = fnv(hash, &m->cur[m->ws], sizeof(m->cur[m->ws]));
@@ -1474,24 +1477,24 @@ drawbar(Monitor *m)
 		y += h + pad / 4;
 	}
 
-	/* tasks on the current workspace, in strip order */
-	y += 2 * pad;
+	/* tasks on the current workspace, in strip order, centred on the bar */
+	span = ntasks * (th + gap) - gap;
+	y = MAX(y + 2 * pad, MIN((bh - span) / 2, bottom - pad - span));
 	wl_list_for_each(c, &clients, link) {
-		int isz = bw - 2 * pad, h = isz + pad / 2;
 		pixman_image_t *ic;
 		if (c->mon != m || c->ws != m->ws)
 			continue;
-		if (y + h > bottom - pad || m->nhits >= (int)LENGTH(m->hits))
+		if (y + th > bottom - pad || m->nhits >= (int)LENGTH(m->hits))
 			break;
 		if (c == m->cur[m->ws])
-			fillrect(img, selbg, pad / 4, y, bw - pad / 2, h);
+			fillrect(img, selbg, pad / 4, y, bw - pad / 2, th);
 		if ((ic = icon(c, isz)))
 			drawicon(img, ic, (bw - isz) / 2, y + pad / 4, isz);
 		else
-			drawline(img, f, bw, y + (h - f->height) / 2, label(c, lb),
+			drawline(img, f, bw, y + (th - f->height) / 2, label(c, lb),
 				c == m->cur[m->ws] ? selfg : barfg);
-		m->hits[m->nhits++] = (Hit){ y, y + h, HitTask, 0, c };
-		y += h + pad / 2;
+		m->hits[m->nhits++] = (Hit){ y, y + th, HitTask, 0, c };
+		y += th + gap;
 	}
 
 	showbuf(m->bar, b, img, m->m.x, m->m.y, barwidth, m->m.height);
