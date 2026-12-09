@@ -6,7 +6,7 @@ PKGS    = wlroots-0.20 wayland-server xkbcommon libinput pixman-1 libdrm libpng
 
 MCFLAGS = -Iprotocols -std=c11 -pedantic -Wall -Wextra -Wno-unused-parameter -O2 \
           -D_POSIX_C_SOURCE=200809L -DWLR_USE_UNSTABLE -DVERSION=\"$(VERSION)\" \
-          `$(PKG_CONFIG) --cflags $(PKGS)` $(CFLAGS)
+          `$(PKG_CONFIG) --cflags $(PKGS)` $(CPPFLAGS) $(CFLAGS)
 MLIBS   = `$(PKG_CONFIG) --libs $(PKGS)` -lfcft -lm $(LDFLAGS)
 
 all: moonchild

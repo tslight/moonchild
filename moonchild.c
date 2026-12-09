@@ -2,7 +2,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
-#include <getopt.h>
 #include <libinput.h>
 #include <math.h>
 #include <signal.h>
@@ -10,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <drm_fourcc.h>
@@ -65,7 +65,7 @@
 #define ALLEDGES (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT)
 
 enum { LyrBg, LyrBottom, LyrTile, LyrBar, LyrTop, LyrFS, LyrOverlay, LyrSwitcher,
-	LyrLock, NLayers };
+	LyrDrag, LyrLock, NLayers };
 enum { HitWs, HitTask };
 
 typedef union {
@@ -174,7 +174,8 @@ struct Monitor {
 /* variables */
 static struct wl_display *dpy;
 static struct wl_event_loop *loop;
-static struct wl_event_source *ticker, *drawsrc;
+static struct wl_event_source *drawsrc;
+static int tickfd;
 static struct wlr_backend *backend;
 static struct wlr_session *session;
 static struct wlr_renderer *drw;
@@ -201,11 +202,13 @@ static int locked;
 static Monitor *selmon;
 static int nkeyboards;
 static int swiping, barpressed; /* swiping: 0 not ours, 1 ours, 2 ours and done */
-static int cycling, cycleidx, asleep;
+static int cycling, cycleidx; /* alt-tab switcher */
+static int asleep;              /* displays off */
 static struct wl_listener statics[32]; /* removed at exit: wlroots asserts on leftovers */
-static int nstatics;    /* alt-tab switcher */
+static int nstatics;
 static uint32_t cyclemods, keymods;
 static double swipedx, swipedy;
+static char bat[16]; /* battery, read once a minute */
 static Icon *icons;        /* cache, by app_id and pixel size */
 static char *datadirs[16]; /* XDG_DATA_HOME, then XDG_DATA_DIRS */
 
@@ -619,7 +622,7 @@ createpopup(struct wl_listener *l, void *data)
 	struct wlr_xdg_popup *p = data;
 	struct wlr_xdg_surface *xp = wlr_xdg_surface_try_from_wlr_surface(p->parent);
 	struct wlr_layer_surface_v1 *lp = wlr_layer_surface_v1_try_from_wlr_surface(p->parent);
-	struct wlr_scene_tree *parent = xp ? xp->data : lp ? ((LayerSurface *)lp->data)->scene->tree : NULL;
+	struct wlr_scene_tree *parent = xp ? xp->data : lp && lp->data ? ((LayerSurface *)lp->data)->scene->tree : NULL;
 	Popup *pp;
 
 	if (!parent)
@@ -1133,7 +1136,7 @@ icon(Client *c, int size)
 	char name[256], path[768], *p;
 	Icon *ic;
 
-	if (!id || !*id || size <= 0)
+	if (!id || !*id || strchr(id, '/') || size <= 0)
 		return NULL;
 	for (ic = icons; ic; ic = ic->next)
 		if (ic->size == size && !strcmp(ic->id, id))
@@ -1187,9 +1190,9 @@ drawbar(Monitor *m)
 {
 	float s = m->output->scale;
 	int bw = (int)ceilf(barwidth * s), bh = (int)ceilf(m->m.height * s);
-	int pad = (int)(barpad * s), y, bottom, i, cap, occupied[LENGTH(wsnames)] = { 0 };
-	char clk[LENGTH(clockfmt)][32] = { { 0 } }, bat[16] = "", path[128], lb[4];
-	uint64_t h = 0xcbf29ce484222325ULL;
+	int pad = (int)(barpad * s), y, bottom, i, occupied[LENGTH(wsnames)] = { 0 };
+	char clk[LENGTH(clockfmt)][32] = { { 0 } }, lb[4];
+	uint64_t hash = 0xcbf29ce484222325ULL;
 	time_t now = time(NULL);
 	struct tm *tm = localtime(&now);
 	struct fcft_font *f;
@@ -1199,9 +1202,6 @@ drawbar(Monitor *m)
 
 	if (!m->bar || bw <= 0 || bh <= 0 || !monfont(m))
 		return;
-	snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity", battery);
-	if ((cap = readint(path)) >= 0) /* some batteries report >100 while charging */
-		snprintf(bat, sizeof(bat), "%d%%", MIN(cap, 100));
 	for (i = 0; i < (int)LENGTH(clockfmt); i++)
 		strftime(clk[i], sizeof(clk[i]), clockfmt[i], tm);
 	wl_list_for_each(c, &clients, link) {
@@ -1209,20 +1209,20 @@ drawbar(Monitor *m)
 			continue;
 		occupied[c->ws] = 1;
 		if (c->ws == m->ws && c->xdg->app_id)
-			h = fnv(h, c->xdg->app_id, strlen(c->xdg->app_id) + 1);
+			hash = fnv(hash, c->xdg->app_id, strlen(c->xdg->app_id) + 1);
 		if (c->ws == m->ws)
-			h = fnv(h, &c, sizeof(c));
+			hash = fnv(hash, &c, sizeof(c));
 	}
-	h = fnv(h, occupied, sizeof(occupied));
-	h = fnv(h, &m->cur[m->ws], sizeof(m->cur[m->ws]));
-	h = fnv(h, &m->ws, sizeof(m->ws));
-	h = fnv(h, &s, sizeof(s));
-	h = fnv(h, &m->m, sizeof(m->m));
-	h = fnv(h, bat, sizeof(bat));
-	h = fnv(h, clk, sizeof(clk));
-	if (h == m->barhash)
+	hash = fnv(hash, occupied, sizeof(occupied));
+	hash = fnv(hash, &m->cur[m->ws], sizeof(m->cur[m->ws]));
+	hash = fnv(hash, &m->ws, sizeof(m->ws));
+	hash = fnv(hash, &s, sizeof(s));
+	hash = fnv(hash, &m->m, sizeof(m->m));
+	hash = fnv(hash, bat, sizeof(bat));
+	hash = fnv(hash, clk, sizeof(clk));
+	if (hash == m->barhash)
 		return;
-	m->barhash = h;
+	m->barhash = hash;
 
 	b = newbuf(bw, bh, &img);
 	fillrect(img, barbg, 0, 0, bw, bh);
@@ -1371,12 +1371,24 @@ cycleend(int commit)
 	focus(c);
 }
 
+/* a wall-clock timer, so the clock is right straight after a suspend */
 static int
-tick(void *data)
+tick(int fd, uint32_t mask, void *data)
 {
-	time_t now = time(NULL);
+	struct itimerspec next = { .it_value.tv_sec = time(NULL) / 60 * 60 + 60 };
+	char path[128];
+	uint64_t n;
+	int cap;
+
+	while (read(fd, &n, sizeof(n)) > 0)
+		;
+	timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &next, NULL);
+	snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity", battery);
+	if ((cap = readint(path)) >= 0) /* some batteries report >100 while charging */
+		snprintf(bat, sizeof(bat), "%d%%", MIN(cap, 100));
+	else
+		bat[0] = '\0';
 	redraw();
-	wl_event_source_timer_update(ticker, (60 - now % 60) * 1000);
 	return 0;
 }
 
@@ -1759,6 +1771,7 @@ motionnotify(uint32_t time)
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		time = now.tv_sec * 1000 + now.tv_nsec / 1000000;
 	}
+	wlr_scene_node_set_position(&layers[LyrDrag]->node, (int)cursor->x, (int)cursor->y);
 	node = wlr_scene_node_at(&scene->tree.node, cursor->x, cursor->y, &sx, &sy);
 	if (node && node->type == WLR_SCENE_NODE_BUFFER
 			&& (ss = wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node))))
@@ -1921,6 +1934,24 @@ setcursorshape(struct wl_listener *l, void *data)
 	struct wlr_cursor_shape_manager_v1_request_set_shape_event *ev = data;
 	if (ev->seat_client == seat->pointer_state.focused_client)
 		wlr_cursor_set_xcursor(cursor, cursor_mgr, wlr_cursor_shape_v1_name(ev->shape));
+}
+
+static void
+requestdrag(struct wl_listener *l, void *data)
+{
+	struct wlr_seat_request_start_drag_event *ev = data;
+	if (wlr_seat_validate_pointer_grab_serial(seat, ev->origin, ev->serial))
+		wlr_seat_start_pointer_drag(seat, ev->drag, ev->serial);
+	else
+		wlr_data_source_destroy(ev->drag->source);
+}
+
+static void
+startdrag(struct wl_listener *l, void *data)
+{
+	struct wlr_drag *drag = data;
+	if (drag->icon)
+		wlr_scene_drag_icon_create(layers[LyrDrag], drag->icon);
 }
 
 static void
@@ -2156,10 +2187,14 @@ setup(void)
 		setcursorshape);
 	LISTEN_STATIC(&seat->events.request_set_selection, setselection);
 	LISTEN_STATIC(&seat->events.request_set_primary_selection, setprimary);
+	LISTEN_STATIC(&seat->events.request_start_drag, requestdrag);
+	LISTEN_STATIC(&seat->events.start_drag, startdrag);
 
 	fcft_init(FCFT_LOG_COLORIZE_AUTO, false, FCFT_LOG_CLASS_ERROR);
 	initdatadirs();
-	ticker = wl_event_loop_add_timer(loop, tick, NULL);
+	if ((tickfd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) < 0)
+		exit(1);
+	wl_event_loop_add_fd(loop, tickfd, WL_EVENT_READABLE, tick, NULL);
 }
 
 int
@@ -2194,7 +2229,7 @@ main(int argc, char *argv[])
 	setenv("WAYLAND_DISPLAY", sock, 1);
 	setenv("XDG_CURRENT_DESKTOP", "moonchild", 0);
 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
-	tick(NULL);
+	tick(tickfd, 0, NULL);
 	for (i = 0; i < LENGTH(autostart); i++)
 		spawnsh(autostart[i]);
 	spawnsh(startcmd);
