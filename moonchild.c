@@ -64,10 +64,10 @@
 	LISTEN((E), &statics[nstatics], (H)); nstatics++; } while (0)
 #define ALLEDGES (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT)
 #define ICONCACHE 32
+#define LABELSZ 13 /* 3 UTF-8 characters */
 
 enum { LyrBg, LyrBottom, LyrTile, LyrBar, LyrTop, LyrFS, LyrDialog, LyrOverlay, LyrSwitcher,
 	LyrDrag, LyrLock, NLayers };
-enum { HitWs, HitTask };
 
 typedef union {
 	int i;
@@ -95,9 +95,9 @@ struct Client {
 	struct wlr_xdg_toplevel *xdg;
 	struct wlr_xdg_toplevel_decoration_v1 *deco;
 	struct wlr_scene_tree *scene;
-	Monitor *mon;
+	Monitor *mon;   /* NULL while unmapped or with no outputs */
 	Client *parent; /* set for a dialog: floats over its parent */
-	int ws, mapped, fullscreen;
+	int ws, fullscreen;
 	struct wl_listener map, unmap, commit, destroy, fullscreen_req,
 		maximize_req, appid, title, deco_mode, deco_destroy;
 };
@@ -123,8 +123,8 @@ typedef struct {
 } Keyboard;
 
 typedef struct {
-	int y0, y1, type, ws;
-	Client *c;
+	int y0, y1, ws;
+	Client *c; /* NULL for a workspace */
 } Hit;
 
 typedef struct Icon {
@@ -440,20 +440,9 @@ arrange(Monitor *m)
 }
 
 static void
-kbfocus(struct wlr_surface *s)
-{
-	struct wlr_keyboard *kb = wlr_seat_get_keyboard(seat);
-	if (!s)
-		wlr_seat_keyboard_notify_clear_focus(seat);
-	else if (kb)
-		wlr_seat_keyboard_notify_enter(seat, s, kb->keycodes, kb->num_keycodes, &kb->modifiers);
-	else
-		wlr_seat_keyboard_notify_enter(seat, s, NULL, 0, NULL);
-}
-
-static void
 refocus(void)
 {
+	struct wlr_keyboard *kb = wlr_seat_get_keyboard(seat);
 	struct wlr_surface *s = NULL;
 	Client *c = selclient();
 	Monitor *m;
@@ -470,7 +459,12 @@ refocus(void)
 	} else if (c) {
 		s = top(c)->xdg->base->surface;
 	}
-	kbfocus(s);
+	if (!s)
+		wlr_seat_keyboard_notify_clear_focus(seat);
+	else if (kb)
+		wlr_seat_keyboard_notify_enter(seat, s, kb->keycodes, kb->num_keycodes, &kb->modifiers);
+	else
+		wlr_seat_keyboard_notify_enter(seat, s, NULL, 0, NULL);
 }
 
 static int
@@ -519,7 +513,10 @@ setfullscreen(Client *c, int on)
 {
 	c->fullscreen = on;
 	wlr_xdg_toplevel_set_fullscreen(c->xdg, on);
-	arrange(c->mon);
+	if (c->mon)
+		arrange(c->mon);
+	else if (selmon) /* not mapped yet */
+		setsize(c, on ? &selmon->m : &selmon->w);
 }
 
 /* c's dialogs go to np, or into the strip after c when it has no parent */
@@ -545,8 +542,7 @@ mapnotify(struct wl_listener *l, void *data)
 	Client *c = wl_container_of(l, c, map);
 	Client *p = clientfromtoplevel(c->xdg->parent), *s = selclient();
 
-	c->mapped = 1;
-	if (p && p->mapped && p->mon) {
+	if (p && p->mon) {
 		c->parent = p;
 		c->mon = p->mon;
 		c->ws = root(p)->ws;
@@ -586,8 +582,8 @@ unmapnotify(struct wl_listener *l, void *data)
 	wl_list_init(&c->link);
 	wl_list_remove(&c->flink);
 	wl_list_init(&c->flink);
-	c->mapped = 0;
 	c->parent = NULL;
+	c->mon = NULL;
 	if (activec == c)
 		activec = NULL;
 	if (p) {
@@ -605,6 +601,15 @@ unmapnotify(struct wl_listener *l, void *data)
 		}
 	}
 	arrange(m);
+}
+
+static void
+decomode(struct wl_listener *l, void *data)
+{
+	Client *c = wl_container_of(l, c, deco_mode);
+	if (c->xdg->base->initialized)
+		wlr_xdg_toplevel_decoration_v1_set_mode(c->deco,
+			WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 
 /* a dialog's size: capped to max, freed again when it shrinks by itself */
@@ -625,19 +630,15 @@ commitnotify(struct wl_listener *l, void *data)
 			floating(c);
 		} else {
 			tile(c);
-			if ((c->fullscreen = c->xdg->requested.fullscreen))
-				wlr_xdg_toplevel_set_fullscreen(c->xdg, true);
-			if (selmon)
-				setsize(c, c->fullscreen ? &selmon->m : &selmon->w);
-			else
+			setfullscreen(c, c->xdg->requested.fullscreen);
+			if (!selmon)
 				wlr_xdg_toplevel_set_size(c->xdg, 0, 0);
 		}
 		if (c->deco)
-			wlr_xdg_toplevel_decoration_v1_set_mode(c->deco,
-				WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+			decomode(&c->deco_mode, NULL);
 		return;
 	}
-	if (!c->mapped || !c->mon)
+	if (!c->mon)
 		return;
 	if (c->parent)
 		setsize(c, &(struct wlr_box){
@@ -652,10 +653,10 @@ fullscreennotify(struct wl_listener *l, void *data)
 	Client *c = wl_container_of(l, c, fullscreen_req);
 	if (!c->xdg->base->initialized)
 		return;
-	if (c->mon && !c->parent)
-		setfullscreen(c, c->xdg->requested.fullscreen);
-	else
+	if (c->parent || (!c->xdg->base->surface->mapped && c->xdg->parent))
 		wlr_xdg_surface_schedule_configure(c->xdg->base);
+	else
+		setfullscreen(c, c->xdg->requested.fullscreen);
 }
 
 static void
@@ -677,15 +678,6 @@ titlenotify(struct wl_listener *l, void *data)
 {
 	if (cycling)
 		redraw();
-}
-
-static void
-decomode(struct wl_listener *l, void *data)
-{
-	Client *c = wl_container_of(l, c, deco_mode);
-	if (c->xdg->base->initialized)
-		wlr_xdg_toplevel_decoration_v1_set_mode(c->deco,
-			WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 
 static void
@@ -770,15 +762,27 @@ static void
 popupcommitnotify(struct wl_listener *l, void *data)
 {
 	Popup *pp = wl_container_of(l, pp, commit);
-	if (pp->p->base->initial_commit)
-		unconstrain(pp);
+	struct wlr_xdg_popup *p = pp->p;
+	struct wlr_xdg_surface *xp;
+	struct wlr_layer_surface_v1 *lp;
+
+	if (!p->base->initial_commit)
+		return;
+	/* layer-shell popups get their parent after creation, so look it up now */
+	xp = wlr_xdg_surface_try_from_wlr_surface(p->parent);
+	lp = wlr_layer_surface_v1_try_from_wlr_surface(p->parent);
+	if (!(pp->parent = xp ? xp->data : lp && lp->data ? ((LayerSurface *)lp->data)->popups : NULL))
+		return;
+	p->base->data = wlr_scene_xdg_surface_create(pp->parent, p->base);
+	unconstrain(pp);
 }
 
 static void
 popupreposition(struct wl_listener *l, void *data)
 {
 	Popup *pp = wl_container_of(l, pp, reposition);
-	unconstrain(pp);
+	if (pp->parent)
+		unconstrain(pp);
 }
 
 static void
@@ -795,17 +799,9 @@ static void
 createpopup(struct wl_listener *l, void *data)
 {
 	struct wlr_xdg_popup *p = data;
-	struct wlr_xdg_surface *xp = wlr_xdg_surface_try_from_wlr_surface(p->parent);
-	struct wlr_layer_surface_v1 *lp = wlr_layer_surface_v1_try_from_wlr_surface(p->parent);
-	struct wlr_scene_tree *parent = xp ? xp->data : lp && lp->data ? ((LayerSurface *)lp->data)->popups : NULL;
-	Popup *pp;
+	Popup *pp = ecalloc(1, sizeof(*pp));
 
-	if (!parent)
-		return;
-	pp = ecalloc(1, sizeof(*pp));
 	pp->p = p;
-	pp->parent = parent;
-	p->base->data = wlr_scene_xdg_surface_create(parent, p->base);
 	LISTEN(&p->base->surface->events.commit, &pp->commit, popupcommitnotify);
 	LISTEN(&p->events.reposition, &pp->reposition, popupreposition);
 	LISTEN(&p->events.destroy, &pp->destroy, popupdestroy);
@@ -815,8 +811,7 @@ static void
 createdeco(struct wl_listener *l, void *data)
 {
 	struct wlr_xdg_toplevel_decoration_v1 *d = data;
-	struct wlr_scene_tree *tree = d->toplevel->base->data;
-	Client *c = tree->node.data;
+	Client *c = clientfromtoplevel(d->toplevel);
 
 	c->deco = d;
 	LISTEN(&d->events.request_mode, &c->deco_mode, decomode);
@@ -829,7 +824,7 @@ activate(struct wl_listener *l, void *data)
 {
 	struct wlr_xdg_activation_v1_request_activate_event *ev = data;
 	Client *c = clientfromsurface(ev->surface);
-	if (c && c->mapped && c->mon && ev->token->seat) /* no focus stealing */
+	if (c && c->mon && ev->token->seat) /* no focus stealing */
 		focus(c);
 }
 
@@ -890,12 +885,10 @@ static void
 layercommitnotify(struct wl_listener *lst, void *data)
 {
 	LayerSurface *l = wl_container_of(lst, l, commit);
-	struct wlr_scene_tree *t = layers[lyrmap[l->ls->current.layer]];
 
 	if (!l->ls->initial_commit && !l->ls->current.committed)
 		return;
-	if (l->scene->tree->node.parent != t)
-		wlr_scene_node_reparent(&l->scene->tree->node, t);
+	wlr_scene_node_reparent(&l->scene->tree->node, layers[lyrmap[l->ls->current.layer]]);
 	arrangelayers(l->mon);
 }
 
@@ -1161,7 +1154,12 @@ static const char *
 label(Client *c, char *buf)
 {
 	const char *id = c->xdg->app_id ? c->xdg->app_id : "?", *dot = strrchr(id, '.');
-	snprintf(buf, 4, "%s", dot && dot[1] ? dot + 1 : id);
+	const char *s = dot && dot[1] ? dot + 1 : id, *e = s;
+	int i;
+
+	for (i = 0; i < 3 && *e; i++)
+		utf8next(&e);
+	snprintf(buf, LABELSZ, "%.*s", (int)(e - s), s);
 	return buf;
 }
 
@@ -1190,13 +1188,14 @@ static int
 desktopicon(const char *path, const char *wmclass, char *icon, size_t n)
 {
 	FILE *f = fopen(path, "r");
-	char line[512], *v;
+	char *line = NULL, *v;
+	size_t cap = 0;
 	int inentry = 0, matched = !wmclass;
 
 	if (!f)
 		return 0;
 	*icon = '\0';
-	while (fgets(line, sizeof(line), f)) {
+	while (getline(&line, &cap, f) > 0) {
 		line[strcspn(line, "\r\n")] = '\0';
 		if (line[0] == '[')
 			inentry = !strcmp(line, "[Desktop Entry]");
@@ -1208,6 +1207,7 @@ desktopicon(const char *path, const char *wmclass, char *icon, size_t n)
 				matched = !strcasecmp(v, wmclass);
 		}
 	}
+	free(line);
 	fclose(f);
 	return matched && *icon;
 }
@@ -1307,12 +1307,9 @@ loadpng(const char *path, int size)
 			| ((px[i] >> 8 & 0xff) * a / 255) << 8 | (px[i] & 0xff) * a / 255;
 	}
 	src = pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, px, w * 4);
-	dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, size, size, NULL, size * 4);
-	if (!src || !dst) {
+	if (!src || !(dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, size, size, NULL, size * 4))) {
 		if (src)
 			pixman_image_unref(src);
-		if (dst)
-			pixman_image_unref(dst);
 		free(px);
 		return NULL;
 	}
@@ -1416,7 +1413,7 @@ drawbar(Monitor *m)
 	int bw = (int)ceilf(barwidth * s), bh = (int)ceilf(m->m.height * s);
 	int pad = (int)(barpad * s), y, bottom, i, occupied[LENGTH(wsnames)] = { 0 };
 	int isz = bw - 2 * pad, th = isz + pad / 2, gap = pad / 2, ntasks = 0, span;
-	char clk[LENGTH(clockfmt)][32] = { { 0 } }, lb[4];
+	char clk[LENGTH(clockfmt)][32] = { { 0 } }, lb[LABELSZ];
 	uint64_t hash = 0xcbf29ce484222325ULL;
 	time_t now = time(NULL);
 	struct tm *tm = localtime(&now);
@@ -1425,20 +1422,23 @@ drawbar(Monitor *m)
 	Client *c;
 	Buf *b;
 
-	if (bw <= 0 || bh <= 0 || !monfont(m))
+	if (bw <= 0 || bh <= 0 || !monfont(m)) {
+		m->nhits = 0;
+		m->barhash = 0;
 		return;
+	}
 	for (i = 0; i < (int)LENGTH(clockfmt); i++)
 		strftime(clk[i], sizeof(clk[i]), clockfmt[i], tm);
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon != m)
 			continue;
 		occupied[c->ws] = 1;
-		if (c->ws == m->ws && c->xdg->app_id)
+		if (c->ws != m->ws)
+			continue;
+		if (c->xdg->app_id)
 			hash = fnv(hash, c->xdg->app_id, strlen(c->xdg->app_id) + 1);
-		if (c->ws == m->ws) {
-			hash = fnv(hash, &c, sizeof(c));
-			ntasks++;
-		}
+		hash = fnv(hash, &c, sizeof(c));
+		ntasks++;
 	}
 	hash = fnv(hash, occupied, sizeof(occupied));
 	hash = fnv(hash, &m->cur[m->ws], sizeof(m->cur[m->ws]));
@@ -1473,7 +1473,7 @@ drawbar(Monitor *m)
 		if (i == m->ws)
 			fillrect(img, selbg, pad / 2, y, bw - pad, h);
 		drawline(img, f, bw, y + pad / 4, wsnames[i], i == m->ws ? selfg : barfg);
-		m->hits[m->nhits++] = (Hit){ y, y + h, HitWs, i, NULL };
+		m->hits[m->nhits++] = (Hit){ y, y + h, i, NULL };
 		y += h + pad / 4;
 	}
 
@@ -1493,7 +1493,7 @@ drawbar(Monitor *m)
 		else
 			drawline(img, f, bw, y + (th - f->height) / 2, label(c, lb),
 				c == m->cur[m->ws] ? selfg : barfg);
-		m->hits[m->nhits++] = (Hit){ y, y + th, HitTask, 0, c };
+		m->hits[m->nhits++] = (Hit){ y, y + th, 0, c };
 		y += th + gap;
 	}
 
@@ -1544,7 +1544,7 @@ drawswitcher(void)
 	int n = ncandidates(), pad, rowh, isz, bw, bh, w, h, i, x, y, ty, first;
 	pixman_image_t *img, *ic;
 	uint32_t fg;
-	char lb[4];
+	char lb[LABELSZ];
 	Client *c;
 	Buf *b;
 
@@ -1654,7 +1654,7 @@ barclick(Monitor *m, double ly)
 		if (y < m->hits[i].y0 || y >= m->hits[i].y1)
 			continue;
 		selmon = m;
-		if (m->hits[i].type == HitTask)
+		if (m->hits[i].c)
 			focus(m->hits[i].c);
 		else if (m->hits[i].ws != m->ws)
 			view(&(Arg){ .i = m->hits[i].ws });
@@ -1852,12 +1852,8 @@ viewprev(const Arg *arg)
 static void
 wsstep(const Arg *arg)
 {
-	int ws;
-	if (!selmon)
-		return;
-	ws = selmon->ws + arg->i;
-	if (ws >= 0 && ws < NWS)
-		view(&(Arg){ .i = ws });
+	if (selmon)
+		view(&(Arg){ .i = selmon->ws + arg->i });
 }
 
 /* input */
@@ -2142,7 +2138,8 @@ static void
 swipeupdate(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_swipe_update_event *ev = data;
-	int dir;
+	double d;
+	int h;
 
 	if (!swiping) {
 		wlr_pointer_gestures_v1_send_swipe_update(gestures, seat, ev->time_msec, ev->dx, ev->dy);
@@ -2152,15 +2149,11 @@ swipeupdate(struct wl_listener *l, void *data)
 		return;
 	swipedx += ev->dx;
 	swipedy += ev->dy;
-	if (fabs(swipedx) >= swipethresh && fabs(swipedx) > fabs(swipedy)) {
-		dir = (swipedx < 0) == !!swipenatural ? +1 : -1;
-		focusstep(&(Arg){ .i = dir });
-		swiping = 2;
-	} else if (fabs(swipedy) >= swipethresh && fabs(swipedy) > fabs(swipedx)) {
-		dir = (swipedy < 0) == !!swipenatural ? +1 : -1;
-		wsstep(&(Arg){ .i = dir });
-		swiping = 2;
-	}
+	h = fabs(swipedx) > fabs(swipedy);
+	if (fabs(d = h ? swipedx : swipedy) < swipethresh || fabs(swipedx) == fabs(swipedy))
+		return;
+	(h ? focusstep : wsstep)(&(Arg){ .i = (d < 0) == !!swipenatural ? +1 : -1 });
+	swiping = 2;
 }
 
 static void
@@ -2313,7 +2306,6 @@ outputrequeststate(struct wl_listener *l, void *data)
 	Monitor *m = wl_container_of(l, m, request_state);
 	const struct wlr_output_event_request_state *ev = data;
 	wlr_output_commit_state(m->output, ev->state);
-	updatemons(NULL, NULL);
 }
 
 static void
