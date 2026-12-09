@@ -1,0 +1,20 @@
+wlroots 0.20
+wayland
+wayland-protocols
+libxkbcommon
+libinput
+pixman
+fcft
+libdrm
+libpng
+foot
+wmenu
+waylock
+emacs
+firefox
+wireplumber
+brightnessctl
+grim
+slurp
+wl-clipboard
+cliphist
