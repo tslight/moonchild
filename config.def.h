@@ -7,7 +7,6 @@ static const uint32_t barfg        = 0xbbbbbbff;
 static const uint32_t statusfg     = 0xffffffff; /* clock, battery */
 static const uint32_t selbg        = 0x7c3aedff; /* current workspace */
 static const uint32_t selfg        = 0xffffffff;
-static const uint32_t taskbg       = 0x2e1065ff; /* focused task */
 static const char *clockfmt[]      = { "%H:%M", "%d/%m" }; /* one line each */
 static const char *battery         = "BAT0"; /* /sys/class/power_supply/ */
 static const int switcherwidth     = 640; /* alt-tab list width, logical px */
@@ -63,8 +62,6 @@ static const Key keys[] = {
 	{ MODKEY|CTRL,   XKB_KEY_h,                 movestep,      { .i = -1 } },
 	{ MODKEY,        XKB_KEY_j,                 wsstep,        { .i = +1 } },
 	{ MODKEY,        XKB_KEY_k,                 wsstep,        { .i = -1 } },
-	{ MODKEY,        XKB_KEY_Down,              wsstep,        { .i = +1 } },
-	{ MODKEY,        XKB_KEY_Up,                wsstep,        { .i = -1 } },
 	{ MODKEY,        XKB_KEY_Tab,               viewprev,      { 0 } },
 	{ MODKEY,        XKB_KEY_space,             spawn,         SHCMD("wmenu-run " MENUARGS) },
 	{ MODKEY,        XKB_KEY_v,                 spawn,         SHCMD("cliphist list | wmenu -l 10 -p clipboard " MENUARGS " | cliphist decode | wl-copy") },
