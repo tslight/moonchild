@@ -76,6 +76,7 @@ static const Key keys[] = {
 	{ MODKEY|ALT,    XKB_KEY_l,                 spawn,         { .v = lockcmd } },
 	{ MODKEY,        XKB_KEY_q,                 killclient,    { 0 } },
 	{ MODKEY,        XKB_KEY_f,                 togglefullscreen, { 0 } },
+	{ MODKEY,        XKB_KEY_s,                 togglesplit,   { 0 } },
 	{ MODKEY,        XKB_KEY_t,                 focusorspawn,  { .v = termcmd } },
 	{ MODKEY,        XKB_KEY_e,                 focusorspawn,  { .v = editcmd } },
 	{ MODKEY,        XKB_KEY_w,                 focusorspawn,  { .v = wwwcmd } },

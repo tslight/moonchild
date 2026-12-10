@@ -156,6 +156,7 @@ static void quit(const Arg *arg);
 static void spawn(const Arg *arg);
 static void tag(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
+static void togglesplit(const Arg *arg);
 static void view(const Arg *arg);
 static void viewprev(const Arg *arg);
 static void wsstep(const Arg *arg);
@@ -174,6 +175,7 @@ struct Monitor {
 	struct wlr_box m, w; /* whole monitor, window area (logical) */
 	int ws, prevws;
 	Client *cur[LENGTH(wsnames)]; /* visible client per workspace */
+	int split[LENGTH(wsnames)];   /* also show the previously focused one */
 	Hit hits[LENGTH(wsnames) + 64];
 	int nhits;
 	struct wlr_session_lock_surface_v1 *locksurf;
@@ -342,24 +344,50 @@ firstonws(Monitor *m, int ws)
 	return NULL;
 }
 
-static struct wlr_box *
-clientbox(Client *c)
+/* a split workspace shows cur and the last focused before it, in strip order:
+ * 1 for the left one, 2 for the right, else 0 */
+static int
+half(Client *c)
 {
-	return root(c)->fullscreen ? &c->mon->m : &c->mon->w;
+	Monitor *m = c->mon;
+	Client *cur = m->cur[c->ws], *o, *f;
+
+	if (!m->split[c->ws] || !cur || cur->fullscreen)
+		return 0;
+	wl_list_for_each(o, &fstack, flink)
+		if (o != cur && o->mon == m && o->ws == c->ws)
+			break;
+	if (&o->flink == &fstack || o->fullscreen || (c != cur && c != o))
+		return 0;
+	wl_list_for_each(f, &clients, link)
+		if (f == cur || f == o)
+			break;
+	return f == c ? 1 : 2;
 }
 
-static void
-place(Client *c)
+static int
+visible(Client *c)
 {
-	struct wlr_box *b = clientbox(c);
-	struct wlr_box *g = &c->xdg->base->geometry;
-	int x = b->x, y = b->y;
+	Client *r = root(c);
+	return r->ws == r->mon->ws && (r == r->mon->cur[r->ws] || half(r));
+}
 
-	if (c->parent) {
-		x += (b->width - g->width) / 2;
-		y += (b->height - g->height) / 2;
+static struct wlr_box
+clientbox(Client *c)
+{
+	Client *r = root(c);
+	struct wlr_box b = c->mon->w;
+	int h;
+
+	if (r->fullscreen)
+		return c->mon->m;
+	if ((h = half(r)) == 1) {
+		b.width /= 2;
+	} else if (h == 2) {
+		b.x += b.width / 2;
+		b.width -= b.width / 2;
 	}
-	wlr_scene_node_set_position(&c->scene->node, x - g->x, y - g->y);
+	return b;
 }
 
 static void
@@ -391,6 +419,30 @@ setsize(Client *c, struct wlr_box *b)
 		wlr_xdg_toplevel_set_size(c->xdg, b->width, b->height);
 }
 
+/* a dialog's size: capped to max, freed again when it shrinks by itself */
+static int
+fit(int want, int sched, int max)
+{
+	return want > max ? max : want < sched ? 0 : sched;
+}
+
+static void
+place(Client *c)
+{
+	struct wlr_box b = clientbox(c);
+	struct wlr_box *g = &c->xdg->base->geometry;
+	int x = b.x, y = b.y;
+
+	if (c->parent) {
+		setsize(c, &(struct wlr_box){
+			.width = fit(g->width, c->xdg->scheduled.width, b.width),
+			.height = fit(g->height, c->xdg->scheduled.height, b.height) });
+		x += (b.width - g->width) / 2;
+		y += (b.height - g->height) / 2;
+	}
+	wlr_scene_node_set_position(&c->scene->node, x - g->x, y - g->y);
+}
+
 static void
 setactive(Client *c, int on)
 {
@@ -420,17 +472,24 @@ redraw(void)
 static void
 arrange(Monitor *m)
 {
+	struct wlr_box b, *g;
 	Client *c;
+	int v;
 
 	if (!m)
 		return;
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon != m)
 			continue;
-		wlr_scene_node_set_enabled(&c->scene->node, c == m->cur[m->ws]);
+		wlr_scene_node_set_enabled(&c->scene->node, (v = visible(c)));
 		wlr_scene_node_reparent(&c->scene->node,
 			layers[c->fullscreen ? LyrFS : LyrTile]);
-		setsize(c, clientbox(c));
+		b = clientbox(c);
+		g = &c->xdg->base->geometry;
+		if (v || !m->split[c->ws]) /* hidden halves wait until shown */
+			setsize(c, &b);
+		wlr_scene_subsurface_tree_set_clip(&c->scene->node, m->split[c->ws]
+			? &(struct wlr_box){ g->x, g->y, b.width, b.height } : NULL);
 		place(c);
 	}
 	wl_list_for_each(c, &dialogs, link) {
@@ -438,7 +497,7 @@ arrange(Monitor *m)
 			continue;
 		c->mon = m;
 		c->ws = root(c)->ws;
-		wlr_scene_node_set_enabled(&c->scene->node, root(c) == m->cur[m->ws]);
+		wlr_scene_node_set_enabled(&c->scene->node, visible(c));
 		place(c);
 	}
 	motionnotify(0);
@@ -618,18 +677,10 @@ decomode(struct wl_listener *l, void *data)
 			WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 
-/* a dialog's size: capped to max, freed again when it shrinks by itself */
-static int
-fit(int want, int sched, int max)
-{
-	return want > max ? max : want < sched ? 0 : sched;
-}
-
 static void
 commitnotify(struct wl_listener *l, void *data)
 {
 	Client *c = wl_container_of(l, c, commit);
-	struct wlr_box *g = &c->xdg->base->geometry;
 
 	if (c->xdg->base->initial_commit) {
 		if (c->xdg->parent) {
@@ -644,13 +695,8 @@ commitnotify(struct wl_listener *l, void *data)
 			decomode(&c->deco_mode, NULL);
 		return;
 	}
-	if (!c->mon)
-		return;
-	if (c->parent)
-		setsize(c, &(struct wlr_box){
-			.width = fit(g->width, c->xdg->scheduled.width, clientbox(c)->width),
-			.height = fit(g->height, c->xdg->scheduled.height, clientbox(c)->height) });
-	place(c);
+	if (c->mon)
+		place(c);
 }
 
 static void
@@ -751,7 +797,7 @@ unconstrain(Popup *pp)
 		root = root->node.parent;
 	wlr_scene_node_coords(&root->node, &lx, &ly);
 	if ((c = root->node.data))
-		box = c->mon ? *clientbox(c) : (struct wlr_box){ 0 };
+		box = c->mon ? clientbox(c) : (struct wlr_box){ 0 };
 	else if ((o = wlr_output_layout_output_at(output_layout, lx, ly)) && o->data)
 		box = ((Monitor *)o->data)->m;
 	else
@@ -1774,7 +1820,7 @@ movestep(const Arg *arg)
 		return;
 	wl_list_remove(&c->link);
 	wl_list_insert(arg->i > 0 ? &n->link : n->link.prev, &c->link);
-	redraw();
+	arrange(selmon);
 }
 
 static void
@@ -1842,6 +1888,15 @@ togglefullscreen(const Arg *arg)
 	Client *c = selclient();
 	if (c)
 		setfullscreen(c, !c->fullscreen);
+}
+
+static void
+togglesplit(const Arg *arg)
+{
+	if (!selmon)
+		return;
+	selmon->split[selmon->ws] ^= 1;
+	arrange(selmon);
 }
 
 static void
