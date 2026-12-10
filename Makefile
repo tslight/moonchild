@@ -24,12 +24,15 @@ clean:
 	rm -f moonchild protocols/*-protocol.h
 
 install: moonchild
-	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/wayland-sessions
+	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/wayland-sessions \
+	         $(DESTDIR)$(PREFIX)/share/xdg-desktop-portal
 	cp -f moonchild $(DESTDIR)$(PREFIX)/bin
 	cp -f moonchild.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions
+	cp -f moonchild-portals.conf $(DESTDIR)$(PREFIX)/share/xdg-desktop-portal
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/moonchild \
-	      $(DESTDIR)$(PREFIX)/share/wayland-sessions/moonchild.desktop
+	      $(DESTDIR)$(PREFIX)/share/wayland-sessions/moonchild.desktop \
+	      $(DESTDIR)$(PREFIX)/share/xdg-desktop-portal/moonchild-portals.conf
 
 .PHONY: all clean install uninstall

@@ -191,7 +191,7 @@ struct Monitor {
 static struct wl_display *dpy;
 static struct wl_event_loop *loop;
 static struct wl_event_source *drawsrc;
-static struct wl_event_source *srcs[4]; /* signals, clock: removed at exit */
+static struct wl_event_source *srcs[5]; /* signals, clock: removed at exit */
 static int tickfd;
 static struct wlr_backend *backend;
 static struct wlr_session *session;
@@ -220,7 +220,8 @@ static int locked;
 static Monitor *selmon;
 static int nkeyboards;
 static int swiping;             /* 0 not ours, 1 ours, 2 ours and done */
-static uint32_t swallow;        /* button whose release is dropped */
+static int pinchdrop, holddrop; /* the gesture woke the displays */
+static uint32_t swallowed;      /* buttons whose release is dropped, by code & 31 */
 static int cycling, cycleidx; /* alt-tab switcher */
 static int asleep;              /* displays off */
 static int lockpending;         /* locked not yet sent */
@@ -1092,8 +1093,11 @@ newlock(struct wl_listener *l, void *data)
 	curlock = lock;
 	locked = 1;
 	lockpending = 1;
-	wl_list_for_each(m, &mons, link)
+	wl_list_for_each(m, &mons, link) {
 		m->lockwait = 1;
+		if (m->output->enabled) /* a relock may damage nothing */
+			wlr_output_schedule_frame(m->output);
+	}
 	redraw();
 	if (cycling)
 		cycleend(0);
@@ -1793,8 +1797,10 @@ poweroutputs(int on)
 		wlr_output_state_set_enabled(&st, on);
 		if (on && (gc = wlr_gamma_control_manager_v1_get_control(gammamgr, m->output))
 				&& wlr_gamma_control_v1_apply(gc, &st) /* the scene only sends it on a change */
-				&& !wlr_output_test_state(m->output, &st))
+				&& !wlr_output_test_state(m->output, &st)) {
 			wlr_output_state_set_color_transform(&st, NULL);
+			wlr_gamma_control_v1_send_failed_and_destroy(gc);
+		}
 		wlr_output_commit_state(m->output, &st);
 		wlr_output_state_finish(&st);
 	}
@@ -1831,12 +1837,17 @@ static void
 checkidle(void)
 {
 	struct wlr_idle_inhibitor_v1 *in;
+	struct wlr_surface *s;
+	struct wlr_xdg_popup *p;
 	Client *c;
 	int on = 0;
 
 	if (!locked && !asleep)
 		wl_list_for_each(in, &inhibitmgr->inhibitors, link) {
-			c = clientfromsurface(wlr_surface_get_root_surface(in->surface));
+			s = wlr_surface_get_root_surface(in->surface);
+			while ((p = wlr_xdg_popup_try_from_wlr_surface(s)) && p->parent)
+				s = wlr_surface_get_root_surface(p->parent);
+			c = clientfromsurface(s);
 			on |= !c || (c->mon && visible(c));
 		}
 	wlr_idle_notifier_v1_set_inhibited(idle, on);
@@ -1952,6 +1963,14 @@ static int
 terminate(int sig, void *data)
 {
 	wl_display_terminate(dpy);
+	return 0;
+}
+
+/* SIGUSR1 turns the displays off, e.g. from swayidle; any input wakes them */
+static int
+sleepsig(int sig, void *data)
+{
+	poweroutputs(0);
 	return 0;
 }
 
@@ -2157,15 +2176,13 @@ createpointer(struct wlr_input_device *dev)
 {
 	struct libinput_device *d;
 
-	if (wlr_input_device_is_libinput(dev) && (d = wlr_libinput_get_device_handle(dev))) {
-		if (libinput_device_config_tap_get_finger_count(d)) {
-			libinput_device_config_tap_set_enabled(d, tap_to_click);
-			libinput_device_config_dwt_set_enabled(d, disable_while_typing);
-		}
-		if (libinput_device_config_scroll_has_natural_scroll(d))
-			libinput_device_config_scroll_set_natural_scroll_enabled(d, natural_scrolling);
-		if (libinput_device_config_accel_is_available(d))
-			libinput_device_config_accel_set_speed(d, accel_speed);
+	/* only touchpads can tap: mice and trackpoints keep libinput's defaults */
+	if (wlr_input_device_is_libinput(dev) && (d = wlr_libinput_get_device_handle(dev))
+			&& libinput_device_config_tap_get_finger_count(d)) {
+		libinput_device_config_tap_set_enabled(d, tap_to_click);
+		libinput_device_config_dwt_set_enabled(d, disable_while_typing);
+		libinput_device_config_scroll_set_natural_scroll_enabled(d, natural_scrolling);
+		libinput_device_config_accel_set_speed(d, accel_speed);
 	}
 	wlr_cursor_attach_input_device(cursor, dev);
 }
@@ -2253,26 +2270,26 @@ static void
 buttonpress(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_button_event *ev = data;
+	uint32_t bit = 1u << (ev->button & 31);
+	int woke = wake();
 	struct wlr_surface *s;
 	double sx, sy;
 	Monitor *m;
 
-	if (wake() && ev->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-		swallow = ev->button;
-		return;
-	}
-	if (ev->state == WL_POINTER_BUTTON_STATE_PRESSED && !locked) {
-		if ((m = barat(cursor->x, cursor->y))) {
-			swallow = ev->button;
-			barclick(m, cursor->y);
+	if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+		if (swallowed & bit) {
+			swallowed &= ~bit;
 			return;
 		}
-		if ((s = surfaceat(cursor->x, cursor->y, &sx, &sy)))
-			clickfocus(wlr_surface_get_root_surface(s));
-	}
-	if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED && ev->button == swallow) {
-		swallow = 0;
+	} else if (woke) {
+		swallowed |= bit;
 		return;
+	} else if (!locked && (m = barat(cursor->x, cursor->y))) {
+		swallowed |= bit;
+		barclick(m, cursor->y);
+		return;
+	} else if (!locked && (s = surfaceat(cursor->x, cursor->y, &sx, &sy))) {
+		clickfocus(wlr_surface_get_root_surface(s));
 	}
 	wlr_seat_pointer_notify_button(seat, ev->time_msec, ev->button, ev->state);
 }
@@ -2338,7 +2355,8 @@ static void
 pinchbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_begin_event *ev = data;
-	wake();
+	if ((pinchdrop = wake()))
+		return;
 	wlr_pointer_gestures_v1_send_pinch_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
 
@@ -2346,6 +2364,8 @@ static void
 pinchupdate(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_update_event *ev = data;
+	if (pinchdrop)
+		return;
 	wlr_pointer_gestures_v1_send_pinch_update(gestures, seat, ev->time_msec,
 		ev->dx, ev->dy, ev->scale, ev->rotation);
 }
@@ -2354,6 +2374,10 @@ static void
 pinchend(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_end_event *ev = data;
+	if (pinchdrop) {
+		pinchdrop = 0;
+		return;
+	}
 	wlr_pointer_gestures_v1_send_pinch_end(gestures, seat, ev->time_msec, ev->cancelled);
 }
 
@@ -2361,7 +2385,8 @@ static void
 holdbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_hold_begin_event *ev = data;
-	wake();
+	if ((holddrop = wake()))
+		return;
 	wlr_pointer_gestures_v1_send_hold_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
 
@@ -2369,6 +2394,10 @@ static void
 holdend(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_hold_end_event *ev = data;
+	if (holddrop) {
+		holddrop = 0;
+		return;
+	}
 	wlr_pointer_gestures_v1_send_hold_end(gestures, seat, ev->time_msec, ev->cancelled);
 }
 
@@ -2552,6 +2581,7 @@ createmon(struct wl_listener *l, void *data)
 	m = ecalloc(1, sizeof(*m));
 	m->output = o;
 	o->data = m;
+	m->lockwait = lockpending;
 	m->bar = wlr_scene_buffer_create(layers[LyrBar], NULL);
 	LISTEN(&o->events.frame, &m->frame, outputframe);
 	LISTEN(&o->events.request_state, &m->request_state, outputrequeststate);
@@ -2582,7 +2612,8 @@ setup(void)
 	loop = wl_display_get_event_loop(dpy);
 	if (!(srcs[0] = wl_event_loop_add_signal(loop, SIGINT, terminate, NULL))
 			|| !(srcs[1] = wl_event_loop_add_signal(loop, SIGTERM, terminate, NULL))
-			|| !(srcs[2] = wl_event_loop_add_signal(loop, SIGHUP, terminate, NULL)))
+			|| !(srcs[2] = wl_event_loop_add_signal(loop, SIGHUP, terminate, NULL))
+			|| !(srcs[3] = wl_event_loop_add_signal(loop, SIGUSR1, sleepsig, NULL)))
 		die("cannot handle signals");
 	if (!(backend = wlr_backend_autocreate(loop, &session)))
 		die("cannot create backend");
@@ -2672,7 +2703,7 @@ setup(void)
 	fcft_init(FCFT_LOG_COLORIZE_AUTO, false, FCFT_LOG_CLASS_ERROR);
 	initdatadirs();
 	if ((tickfd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) < 0
-			|| !(srcs[3] = wl_event_loop_add_fd(loop, tickfd, WL_EVENT_READABLE, tick, NULL)))
+			|| !(srcs[4] = wl_event_loop_add_fd(loop, tickfd, WL_EVENT_READABLE, tick, NULL)))
 		die("cannot create clock timer");
 }
 
