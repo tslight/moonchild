@@ -86,6 +86,11 @@ typedef struct {
 	float scale;
 } MonitorRule;
 
+typedef struct {
+	int below; /* battery % */
+	uint32_t fg, bg;
+} BatColor;
+
 typedef struct Monitor Monitor;
 
 typedef struct Client Client;
@@ -216,6 +221,7 @@ static int nstatics;
 static uint32_t cyclemods, keymods;
 static double swipedx, swipedy;
 static char bat[16]; /* battery, read once a minute */
+static const BatColor *batcol; /* NULL: statusfg on barbg */
 static Icon *icons;        /* cache, by app_id and pixel size */
 static char *datadirs[16]; /* XDG_DATA_HOME, then XDG_DATA_DIRS */
 
@@ -1383,17 +1389,16 @@ drawicon(pixman_image_t *dst, pixman_image_t *ic, int x, int y, int size)
 	pixman_image_composite32(PIXMAN_OP_OVER, ic, NULL, dst, 0, 0, 0, 0, x, y, size, size);
 }
 
-static int
-readint(const char *path)
+static void
+readbat(const char *file, char *buf, int n)
 {
-	FILE *f = fopen(path, "r");
-	int v = -1;
-	if (f) {
-		if (fscanf(f, "%d", &v) != 1)
-			v = -1;
+	char path[128];
+	FILE *f;
+	snprintf(path, sizeof(path), "/sys/class/power_supply/%s/%s", battery, file);
+	if (!(f = fopen(path, "r")) || !fgets(buf, n, f))
+		buf[0] = '\0';
+	if (f)
 		fclose(f);
-	}
-	return v;
 }
 
 /* FNV-1a */
@@ -1459,8 +1464,11 @@ drawbar(Monitor *m)
 	f = m->barfont ? m->barfont : m->font;
 	bottom = y = bh - (int)LENGTH(clockfmt) * f->height
 		- (*bat ? f->height + pad / 2 : 0);
-	if (*bat)
-		y += pad / 2 + drawline(img, f, bw, y, bat, statusfg);
+	if (*bat) {
+		if (batcol)
+			fillrect(img, batcol->bg, pad / 2, y - pad / 4, bw - pad, f->height + pad / 2);
+		y += pad / 2 + drawline(img, f, bw, y, bat, batcol ? batcol->fg : statusfg);
+	}
 	for (i = 0; i < (int)LENGTH(clockfmt); i++)
 		y += drawline(img, f, bw, y, clk[i], statusfg);
 
@@ -1612,9 +1620,9 @@ tick(int fd, uint32_t mask, void *data)
 {
 	struct itimerspec next = { .it_value.tv_sec = time(NULL) / 60 * 60 + 60 };
 	Monitor *m;
-	char path[128];
+	char cap[8], st[16];
 	uint64_t n;
-	int cap;
+	int pct, ac, i;
 
 	while (read(fd, &n, sizeof(n)) > 0)
 		;
@@ -1622,11 +1630,20 @@ tick(int fd, uint32_t mask, void *data)
 	wl_list_for_each(m, &mons, link)
 		if (!m->font)
 			m->fontscale = 0;
-	snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity", battery);
-	if ((cap = readint(path)) >= 0) /* some batteries report >100 while charging */
-		snprintf(bat, sizeof(bat), "%d%%", MIN(cap, 100));
+	readbat("capacity", cap, sizeof(cap));
+	readbat("status", st, sizeof(st));
+	pct = *cap ? MIN(atoi(cap), 100) : -1; /* some batteries report >100 while charging */
+	ac = strncmp(st, "Discharging", 11) != 0;
+	if (pct >= 0 && !(ac && pct > bathide))
+		snprintf(bat, sizeof(bat), "%d%%%s", pct, ac ? batcharging : "");
 	else
 		bat[0] = '\0';
+	batcol = NULL;
+	for (i = 0; pct >= 0 && i < (int)LENGTH(batcolors); i++)
+		if (pct < batcolors[i].below) {
+			batcol = &batcolors[i];
+			break;
+		}
 	redraw();
 	return 0;
 }

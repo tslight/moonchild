@@ -9,6 +9,13 @@ static const uint32_t selbg        = 0x7c3aedff; /* current workspace */
 static const uint32_t selfg        = 0xffffffff;
 static const char *clockfmt[]      = { "%H:%M", "%d/%m" }; /* one line each */
 static const char *battery         = "BAT0"; /* /sys/class/power_supply/ */
+static const char *batcharging     = "+"; /* after the % when not discharging */
+static const int bathide           = 95; /* hide above this % when not discharging */
+static const BatColor batcolors[]  = {
+	/* below %, fg, bg. first match wins, else statusfg on barbg */
+	{ 25, 0xffffffff, 0x8b0000ff },
+	{ 51, 0xffff00ff, 0x000000ff },
+};
 static const int switcherwidth     = 640; /* alt-tab list width, logical px */
 static const char *wsnames[]       = { "1", "2", "3", "4", "5", "6", "7", "8", "9" };
 /* monitors: name, scale (0 = guess from physical size). first match wins */
