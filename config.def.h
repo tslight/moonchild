@@ -37,7 +37,7 @@ static const char *autostart[]     = { "wl-paste --watch cliphist store", NULL }
 #define CTRL   WLR_MODIFIER_CTRL
 #define SHIFT  WLR_MODIFIER_SHIFT
 #define SHCMD(cmd) { .v = (const char *[]){ "/bin/sh", "-c", cmd, NULL } }
-#define SHOT(cmd) SHCMD("d=${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots; mkdir -p \"$d\"; " \
+#define SHOT(cmd) SHCMD("d=${XDG_PICTURES_DIR:-$HOME/img}/scrot; mkdir -p \"$d\"; " \
 	"f=\"$d/$(date +%F-%H%M%S).png\"; " cmd " \"$f\" && wl-copy -t image/png <\"$f\"")
 #define MENUARGS "-i -f 'monospace bold 13' -N 000000 -n bbbbbb -M 7c3aed -m ffffff -S 7c3aed -s ffffff"
 #define WS(KEY, N) \
