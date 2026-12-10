@@ -29,6 +29,9 @@
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_fractional_scale_v1.h>
+#include <wlr/types/wlr_gamma_control_v1.h>
+#include <wlr/types/wlr_idle_inhibit_v1.h>
+#include <wlr/types/wlr_idle_notify_v1.h>
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
@@ -180,6 +183,7 @@ struct Monitor {
 	int nhits;
 	struct wlr_session_lock_surface_v1 *locksurf;
 	struct wlr_scene_tree *locktree;
+	int lockwait; /* no frame here shows the lock yet */
 	struct wl_listener frame, request_state, destroy, locksurf_destroy;
 };
 
@@ -215,9 +219,14 @@ static struct wl_listener lock_newsurf, lock_unlock, lock_destroy;
 static int locked;
 static Monitor *selmon;
 static int nkeyboards;
-static int swiping, barpressed; /* swiping: 0 not ours, 1 ours, 2 ours and done */
+static int swiping;             /* 0 not ours, 1 ours, 2 ours and done */
+static uint32_t swallow;        /* button whose release is dropped */
 static int cycling, cycleidx; /* alt-tab switcher */
 static int asleep;              /* displays off */
+static int lockpending;         /* locked not yet sent */
+static struct wlr_idle_notifier_v1 *idle;
+static struct wlr_idle_inhibit_manager_v1 *inhibitmgr;
+static struct wlr_gamma_control_manager_v1 *gammamgr;
 static struct wl_listener statics[32]; /* removed at exit: wlroots asserts on leftovers */
 static int nstatics;
 static uint32_t cyclemods, keymods;
@@ -452,6 +461,7 @@ setactive(Client *c, int on)
 
 static void drawbars(void);
 static void drawswitcher(void);
+static void checkidle(void);
 static void motionnotify(uint32_t time);
 
 static void
@@ -460,6 +470,7 @@ drawnow(void *data)
 	drawsrc = NULL;
 	drawbars();
 	drawswitcher();
+	checkidle();
 }
 
 static void
@@ -995,6 +1006,22 @@ placelock(Monitor *m)
 	wlr_session_lock_surface_v1_configure(m->locksurf, m->m.width, m->m.height);
 }
 
+/* locked is sent once every lit output has shown the lock; on another VT none is */
+static void
+checklocked(void)
+{
+	Monitor *m;
+
+	if (!curlock || !lockpending)
+		return;
+	if (!session || session->active)
+		wl_list_for_each(m, &mons, link)
+			if (m->lockwait && m->output->enabled)
+				return;
+	lockpending = 0;
+	wlr_session_lock_v1_send_locked(curlock);
+}
+
 static void
 endlock(void)
 {
@@ -1056,6 +1083,7 @@ static void
 newlock(struct wl_listener *l, void *data)
 {
 	struct wlr_session_lock_v1 *lock = data;
+	Monitor *m;
 
 	if (curlock) { /* already locked by a live locker */
 		wlr_session_lock_v1_destroy(lock);
@@ -1063,15 +1091,22 @@ newlock(struct wl_listener *l, void *data)
 	}
 	curlock = lock;
 	locked = 1;
+	lockpending = 1;
+	wl_list_for_each(m, &mons, link)
+		m->lockwait = 1;
+	redraw();
 	if (cycling)
 		cycleend(0);
 	wlr_scene_node_set_enabled(&lockbg->node, true);
+	wlr_seat_keyboard_end_grab(seat); /* a menu's grab would keep the keyboard */
+	wlr_seat_pointer_end_grab(seat);
 	wlr_seat_pointer_clear_focus(seat);
+	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 	refocus();
 	LISTEN(&lock->events.new_surface, &lock_newsurf, newlocksurface);
 	LISTEN(&lock->events.unlock, &lock_unlock, unlocknotify);
 	LISTEN(&lock->events.destroy, &lock_destroy, lockdestroynotify);
-	wlr_session_lock_v1_send_locked(lock);
+	checklocked();
 }
 
 /* bar */
@@ -1749,22 +1784,79 @@ cycle(const Arg *arg)
 static void
 poweroutputs(int on)
 {
+	struct wlr_gamma_control_v1 *gc;
 	struct wlr_output_state st;
 	Monitor *m;
 
-	wlr_output_state_init(&st);
-	wlr_output_state_set_enabled(&st, on);
-	wl_list_for_each(m, &mons, link)
+	wl_list_for_each(m, &mons, link) {
+		wlr_output_state_init(&st);
+		wlr_output_state_set_enabled(&st, on);
+		if (on && (gc = wlr_gamma_control_manager_v1_get_control(gammamgr, m->output))
+				&& wlr_gamma_control_v1_apply(gc, &st) /* the scene only sends it on a change */
+				&& !wlr_output_test_state(m->output, &st))
+			wlr_output_state_set_color_transform(&st, NULL);
 		wlr_output_commit_state(m->output, &st);
-	wlr_output_state_finish(&st);
+		wlr_output_state_finish(&st);
+	}
 	asleep = !on;
+	checklocked();
+	redraw();
 }
 
 static void
+active(void)
+{
+	static time_t last;
+	time_t now = time(NULL);
+
+	if (now != last) { /* at most once a second: each call rearms the idle timers */
+		last = now;
+		wlr_idle_notifier_v1_notify_activity(idle, seat);
+	}
+}
+
+/* returns 1 if the displays were off: the waking input does nothing else */
+static int
 wake(void)
 {
-	if (asleep)
-		poweroutputs(1);
+	active();
+	if (!asleep)
+		return 0;
+	poweroutputs(1);
+	return 1;
+}
+
+/* idle timers stop while an inhibitor's window can be seen: not when locked or dark */
+static void
+checkidle(void)
+{
+	struct wlr_idle_inhibitor_v1 *in;
+	Client *c;
+	int on = 0;
+
+	if (!locked && !asleep)
+		wl_list_for_each(in, &inhibitmgr->inhibitors, link) {
+			c = clientfromsurface(wlr_surface_get_root_surface(in->surface));
+			on |= !c || (c->mon && visible(c));
+		}
+	wlr_idle_notifier_v1_set_inhibited(idle, on);
+}
+
+static void
+inhibitordestroy(struct wl_listener *l, void *data)
+{
+	wl_list_remove(&l->link);
+	free(l);
+	redraw(); /* the inhibitor is unlisted by then */
+}
+
+static void
+createinhibitor(struct wl_listener *l, void *data)
+{
+	struct wlr_idle_inhibitor_v1 *in = data;
+	struct wl_listener *dl = ecalloc(1, sizeof(*dl));
+	LISTEN(&in->events.destroy, dl, inhibitordestroy);
+	redraw();
 }
 
 static void
@@ -1956,6 +2048,7 @@ keypress(struct wl_listener *l, void *data)
 	size_t j;
 
 	keymods = CLEANMASK(wlr_keyboard_get_modifiers(k->kb));
+	active();
 	if (asleep && pressed) { /* the waking key is not typed */
 		poweroutputs(1);
 		return;
@@ -2164,18 +2257,21 @@ buttonpress(struct wl_listener *l, void *data)
 	double sx, sy;
 	Monitor *m;
 
-	wake();
+	if (wake() && ev->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		swallow = ev->button;
+		return;
+	}
 	if (ev->state == WL_POINTER_BUTTON_STATE_PRESSED && !locked) {
 		if ((m = barat(cursor->x, cursor->y))) {
-			barpressed = 1;
+			swallow = ev->button;
 			barclick(m, cursor->y);
 			return;
 		}
 		if ((s = surfaceat(cursor->x, cursor->y, &sx, &sy)))
 			clickfocus(wlr_surface_get_root_surface(s));
 	}
-	if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED && barpressed) {
-		barpressed = 0;
+	if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED && ev->button == swallow) {
+		swallow = 0;
 		return;
 	}
 	wlr_seat_pointer_notify_button(seat, ev->time_msec, ev->button, ev->state);
@@ -2185,7 +2281,8 @@ static void
 axisnotify(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_axis_event *ev = data;
-	wake();
+	if (wake())
+		return;
 	wlr_seat_pointer_notify_axis(seat, ev->time_msec, ev->orientation, ev->delta,
 		ev->delta_discrete, ev->source, ev->relative_direction);
 }
@@ -2201,7 +2298,7 @@ swipebegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_swipe_begin_event *ev = data;
 	swipedx = swipedy = 0;
-	if ((swiping = ev->fingers == swipefingers))
+	if ((swiping = wake() ? 2 : ev->fingers == swipefingers))
 		return;
 	wlr_pointer_gestures_v1_send_swipe_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
@@ -2241,6 +2338,7 @@ static void
 pinchbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_begin_event *ev = data;
+	wake();
 	wlr_pointer_gestures_v1_send_pinch_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
 
@@ -2263,6 +2361,7 @@ static void
 holdbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_hold_begin_event *ev = data;
+	wake();
 	wlr_pointer_gestures_v1_send_hold_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
 
@@ -2367,7 +2466,10 @@ outputframe(struct wl_listener *l, void *data)
 	struct wlr_scene_output *so = wlr_scene_get_scene_output(scene, m->output);
 	struct timespec now;
 
-	wlr_scene_output_commit(so, NULL);
+	if (wlr_scene_output_commit(so, NULL) && m->lockwait) {
+		m->lockwait = 0;
+		checklocked();
+	}
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(so, &now);
 }
@@ -2419,6 +2521,7 @@ outputdestroy(struct wl_listener *l, void *data)
 	free(m);
 	arrange(other);
 	focus(selclient());
+	checklocked();
 }
 
 static void
@@ -2531,6 +2634,11 @@ setup(void)
 	LISTEN_STATIC(&wlr_layer_shell_v1_create(dpy, 4)->events.new_surface, createlayer);
 	LISTEN_STATIC(&wlr_session_lock_manager_v1_create(dpy)->events.new_lock, newlock);
 	LISTEN_STATIC(&wlr_xdg_activation_v1_create(dpy)->events.request_activate, activate);
+	inhibitmgr = wlr_idle_inhibit_v1_create(dpy);
+	LISTEN_STATIC(&inhibitmgr->events.new_inhibitor, createinhibitor);
+	idle = wlr_idle_notifier_v1_create(dpy);
+	gammamgr = wlr_gamma_control_manager_v1_create(dpy);
+	wlr_scene_set_gamma_control_manager_v1(scene, gammamgr);
 
 	cursor = wlr_cursor_create();
 	wlr_cursor_attach_output_layout(cursor, output_layout);

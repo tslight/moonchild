@@ -1,4 +1,4 @@
-wlroots 0.20
+wlroots0.20
 wayland
 wayland-protocols
 libxkbcommon
@@ -18,3 +18,5 @@ grim
 slurp
 wl-clipboard
 cliphist
+wlsunset
+swayidle

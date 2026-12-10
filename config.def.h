@@ -36,8 +36,6 @@ static const double accel_speed    = 0.0;  /* -1.0 .. 1.0 */
 static const unsigned swipefingers = 3;
 static const double swipethresh    = 100; /* distance before a swipe acts */
 static const int swipenatural      = 1; /* content follows fingers */
-/* commands run at startup, via /bin/sh -c */
-static const char *autostart[]     = { "wl-paste --watch cliphist store", NULL };
 
 #define MODKEY WLR_MODIFIER_LOGO
 #define ALT    WLR_MODIFIER_ALT
@@ -46,6 +44,7 @@ static const char *autostart[]     = { "wl-paste --watch cliphist store", NULL }
 #define SHCMD(cmd) { .v = (const char *[]){ "/bin/sh", "-c", cmd, NULL } }
 #define SHOT(cmd) SHCMD("d=${XDG_PICTURES_DIR:-$HOME/img}/scrot; mkdir -p \"$d\"; " \
 	"f=\"$d/$(date +%F-%H%M%S).png\"; " cmd " \"$f\" && wl-copy -t image/png <\"$f\"")
+#define LOCKCMD "waylock -fork-on-lock -init-color 0x000000 -input-color 0x7c3aed -fail-color 0xcc0000"
 #define MENUARGS "-i -f 'monospace bold 13' -N 000000 -n bbbbbb -M 7c3aed -m ffffff -S 7c3aed -s ffffff"
 #define WS(KEY, N) \
 	{ MODKEY,      KEY, view, { .i = N } }, \
@@ -56,8 +55,13 @@ static const char *termcmd[] = { "foot",    "foot",    NULL };
 static const char *editcmd[] = { "emacs",   "emacs",   NULL };
 static const char *wwwcmd[]  = { "firefox", "firefox", NULL };
 
-static const char *lockcmd[] = { "waylock", "-init-color", "0x000000",
-	"-input-color", "0x7c3aed", "-fail-color", "0xcc0000", NULL };
+/* commands run at startup, via /bin/sh -c */
+static const char *autostart[] = {
+	"wl-paste --watch cliphist store",
+	"wlsunset -S 09:00 -s 17:00",
+	"swayidle -w timeout 300 '" LOCKCMD "' timeout 900 'systemctl suspend' before-sleep '" LOCKCMD "'",
+	NULL,
+};
 
 /* bindings with no modifier (media keys) also work on the lock screen */
 static const Key keys[] = {
@@ -73,7 +77,7 @@ static const Key keys[] = {
 	{ MODKEY,        XKB_KEY_Tab,               viewprev,      { 0 } },
 	{ MODKEY,        XKB_KEY_space,             spawn,         SHCMD("wmenu-run " MENUARGS) },
 	{ MODKEY,        XKB_KEY_v,                 spawn,         SHCMD("cliphist list | wmenu -l 10 -p clipboard " MENUARGS " | cliphist decode | wl-copy") },
-	{ MODKEY|ALT,    XKB_KEY_l,                 spawn,         { .v = lockcmd } },
+	{ MODKEY|ALT,    XKB_KEY_l,                 spawn,         SHCMD(LOCKCMD) },
 	{ MODKEY,        XKB_KEY_q,                 killclient,    { 0 } },
 	{ MODKEY,        XKB_KEY_f,                 togglefullscreen, { 0 } },
 	{ MODKEY,        XKB_KEY_s,                 togglesplit,   { 0 } },
