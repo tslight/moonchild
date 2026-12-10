@@ -9,25 +9,24 @@
 MOONCHILD: A PROLOGUE
 =====================
 
-Somewhat Suckless Scrolling Butterfly Kiosk, built on wlroots...
+Sick of Fanta Suckless Scrolling Butterfly Kiosk, built on w(obb)l(y)roots...
 
-"Yeah, I know. I'm guilty. I understand that. I knew it was a crime,
-and I did it anyway. Shit, why argue? I'm a fucking criminal, look at
-me."
+"Yeah, I know. I'm guilty. I understand that. I knew it was a crime, and I did
+it anyway. Shit, why argue? I'm a fucking criminal, look at me."
 
-Inspired by dwl & niri, Moonchild is my first foray into Wayland
-compositing - hence sticking with "path of least resistance" wlroots
-for the time being...
+Inspired by dwl & niri, Moonchild is my first foray into Wayland compositing -
+hence sticking with "path of least resistance" wlroots for the time being...
 
-Like dwm or dwl she is configured by copying config.def.h to config.h
-and hacking prior to compiling. IFKYK.
+There's still a long Way to go until we reach the promised Land...
 
-She is designed to be a monocle mode only, kiosk style scroller -
-ideal for smaller screens or those of us who confine tiling
-shenanigans to our terminals and/or editors.
+Like other projects proporting to suck less, she is configured by copying
+config.def.h to config.h prior to compiling.
 
-She is small, simple, highly opinionated, full of contradictions and
-probably won't be understood or enjoyed by a great deal of people!
+She is designed to be a monocle mode only, kiosk style scroller - ideal for
+smaller screens or those of us who confine tiling shenanigans to our terminals
+and/or editors.
 
-However, she will keep The Black Lodge at bay for the forseeable
-future...
+She aims to be small, simple, opinionated, paradoxical and probably won't be
+understood or enjoyed by a great deal of neophytes!
+
+However, she will keep The Black Lodge at bay for the forseeable future. 93.
