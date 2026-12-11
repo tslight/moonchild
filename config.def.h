@@ -58,9 +58,9 @@ static const char *wwwcmd[]  = { "firefox", "firefox", NULL };
 /* commands run at startup, via /bin/sh -c */
 static const char *autostart[] = {
 	"wl-paste --watch cliphist store",
-	"wlsunset -S 09:00 -s 17:00",
+	"wlsunset -S 09:00 -s 17:00 -T 6000 -t 3500",
 	/* dim at 90s, off at 3m, lock at 5m, suspend at 15m */
-	"swayidle -w timeout 90 'brightnessctl -q -s set 5%' resume 'brightnessctl -q -r' "
+	"swayidle -w timeout 90 'brightnessctl -q -s set 1%' resume 'brightnessctl -q -r' "
 		"timeout 180 'pkill -USR1 -x moonchild' "
 		"timeout 300 '" LOCKCMD "' timeout 900 'systemctl suspend' before-sleep '" LOCKCMD "'",
 	NULL,
