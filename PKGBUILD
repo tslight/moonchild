@@ -15,6 +15,7 @@ optdepends=('emacs: editor binding (MOD+e)'
             'firefox: browser binding (MOD+w)')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
+options=(!debug)
 source=("git+$url.git")
 sha256sums=(SKIP)
 

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -191,7 +192,8 @@ struct Monitor {
 static struct wl_display *dpy;
 static struct wl_event_loop *loop;
 static struct wl_event_source *drawsrc;
-static struct wl_event_source *srcs[5]; /* signals, clock: removed at exit */
+static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1 };
+static struct wl_event_source *srcs[LENGTH(sigs) + 1]; /* signals, clock: removed at exit */
 static int tickfd;
 static struct wlr_backend *backend;
 static struct wlr_session *session;
@@ -220,7 +222,7 @@ static int locked;
 static Monitor *selmon;
 static int nkeyboards;
 static int swiping;             /* 0 not ours, 1 ours, 2 ours and done */
-static int pinchdrop, holddrop; /* the gesture woke the displays */
+static int gesturedrop;         /* this pinch or hold woke the displays */
 static uint32_t swallowed;      /* buttons whose release is dropped, by code & 31 */
 static int cycling, cycleidx; /* alt-tab switcher */
 static int asleep;              /* displays off */
@@ -1030,6 +1032,7 @@ endlock(void)
 	wl_list_remove(&lock_unlock.link);
 	wl_list_remove(&lock_destroy.link);
 	curlock = NULL;
+	lockpending = 0;
 }
 
 static void
@@ -1274,11 +1277,19 @@ initdatadirs(void)
 		datadirs[n++] = d;
 }
 
+/* reading a FIFO named like an icon or .desktop file would hang the compositor */
+static int
+isfile(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 /* read Icon= from a .desktop file; if wmclass is set, StartupWMClass must match */
 static int
 desktopicon(const char *path, const char *wmclass, char *icon, size_t n)
 {
-	FILE *f = fopen(path, "r");
+	FILE *f = isfile(path) ? fopen(path, "r") : NULL;
 	char *line = NULL, *v;
 	size_t cap = 0;
 	int inentry = 0, matched = !wmclass;
@@ -1344,13 +1355,13 @@ iconfile(const char *name, int size, char *out, size_t n)
 
 	if (name[0] == '/') {
 		snprintf(out, n, "%s", name);
-		return access(out, R_OK) == 0;
+		return isfile(out);
 	}
 	for (j = 0; j < (int)LENGTH(sizes); j++)
 		for (i = 0; datadirs[i]; i++) {
 			snprintf(p, sizeof(p), "%s/icons/hicolor/%dx%d/apps/%s.png",
 				datadirs[i], sizes[j], sizes[j], name);
-			if (access(p, R_OK) == 0) {
+			if (isfile(p)) {
 				snprintf(out, n, "%s", p);
 				found = 1;
 				if (sizes[j] >= size)
@@ -1361,7 +1372,7 @@ iconfile(const char *name, int size, char *out, size_t n)
 	if (found)
 		return 1;
 	snprintf(out, n, "/usr/share/pixmaps/%s.png", name);
-	return access(out, R_OK) == 0;
+	return isfile(out);
 }
 
 static pixman_image_t *
@@ -1434,7 +1445,6 @@ icon(Client *c, int size)
 	const char *id = c->xdg->app_id;
 	char name[256], path[768], *p;
 	Icon **pp, *ic;
-	size_t len;
 	int n = 0;
 
 	if (!id || !*id || strchr(id, '/') || size <= 0)
@@ -1452,9 +1462,9 @@ icon(Client *c, int size)
 		iconfree(*pp);
 		*pp = NULL;
 	}
-	len = strlen(id);
 	ic = ecalloc(1, sizeof(*ic));
-	ic->id = memcpy(ecalloc(len + 1, 1), id, len);
+	if (!(ic->id = strdup(id)))
+		die("out of memory");
 	ic->size = size;
 	ic->next = icons;
 	icons = ic;
@@ -1959,18 +1969,14 @@ spawn(const Arg *arg)
 	}
 }
 
+/* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them); the rest quit */
 static int
-terminate(int sig, void *data)
+onsignal(int sig, void *data)
 {
-	wl_display_terminate(dpy);
-	return 0;
-}
-
-/* SIGUSR1 turns the displays off, e.g. from swayidle; any input wakes them */
-static int
-sleepsig(int sig, void *data)
-{
-	poweroutputs(0);
+	if (sig == SIGUSR1)
+		poweroutputs(0);
+	else
+		wl_display_terminate(dpy);
 	return 0;
 }
 
@@ -2355,7 +2361,7 @@ static void
 pinchbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_begin_event *ev = data;
-	if ((pinchdrop = wake()))
+	if ((gesturedrop = wake()))
 		return;
 	wlr_pointer_gestures_v1_send_pinch_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
@@ -2364,7 +2370,7 @@ static void
 pinchupdate(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_update_event *ev = data;
-	if (pinchdrop)
+	if (gesturedrop)
 		return;
 	wlr_pointer_gestures_v1_send_pinch_update(gestures, seat, ev->time_msec,
 		ev->dx, ev->dy, ev->scale, ev->rotation);
@@ -2374,18 +2380,16 @@ static void
 pinchend(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_end_event *ev = data;
-	if (pinchdrop) {
-		pinchdrop = 0;
-		return;
-	}
-	wlr_pointer_gestures_v1_send_pinch_end(gestures, seat, ev->time_msec, ev->cancelled);
+	if (!gesturedrop)
+		wlr_pointer_gestures_v1_send_pinch_end(gestures, seat, ev->time_msec, ev->cancelled);
+	gesturedrop = 0;
 }
 
 static void
 holdbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_hold_begin_event *ev = data;
-	if ((holddrop = wake()))
+	if ((gesturedrop = wake()))
 		return;
 	wlr_pointer_gestures_v1_send_hold_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
@@ -2394,11 +2398,9 @@ static void
 holdend(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_hold_end_event *ev = data;
-	if (holddrop) {
-		holddrop = 0;
-		return;
-	}
-	wlr_pointer_gestures_v1_send_hold_end(gestures, seat, ev->time_msec, ev->cancelled);
+	if (!gesturedrop)
+		wlr_pointer_gestures_v1_send_hold_end(gestures, seat, ev->time_msec, ev->cancelled);
+	gesturedrop = 0;
 }
 
 static void
@@ -2610,11 +2612,9 @@ setup(void)
 	if (!(dpy = wl_display_create()))
 		die("cannot create display");
 	loop = wl_display_get_event_loop(dpy);
-	if (!(srcs[0] = wl_event_loop_add_signal(loop, SIGINT, terminate, NULL))
-			|| !(srcs[1] = wl_event_loop_add_signal(loop, SIGTERM, terminate, NULL))
-			|| !(srcs[2] = wl_event_loop_add_signal(loop, SIGHUP, terminate, NULL))
-			|| !(srcs[3] = wl_event_loop_add_signal(loop, SIGUSR1, sleepsig, NULL)))
-		die("cannot handle signals");
+	for (i = 0; i < (int)LENGTH(sigs); i++)
+		if (!(srcs[i] = wl_event_loop_add_signal(loop, sigs[i], onsignal, NULL)))
+			die("cannot handle signals");
 	if (!(backend = wlr_backend_autocreate(loop, &session)))
 		die("cannot create backend");
 	if (!(drw = wlr_renderer_autocreate(backend)))
@@ -2703,7 +2703,7 @@ setup(void)
 	fcft_init(FCFT_LOG_COLORIZE_AUTO, false, FCFT_LOG_CLASS_ERROR);
 	initdatadirs();
 	if ((tickfd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) < 0
-			|| !(srcs[4] = wl_event_loop_add_fd(loop, tickfd, WL_EVENT_READABLE, tick, NULL)))
+			|| !(srcs[LENGTH(sigs)] = wl_event_loop_add_fd(loop, tickfd, WL_EVENT_READABLE, tick, NULL)))
 		die("cannot create clock timer");
 }
 
