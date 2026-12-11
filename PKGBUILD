@@ -9,7 +9,7 @@ url='https://github.com/tslight/moonchild'
 license=(ISC)
 depends=(glibc wlroots0.20 wayland libxkbcommon libinput pixman fcft libpng
          foot wmenu waylock wireplumber brightnessctl grim slurp
-         wl-clipboard cliphist wlsunset swayidle)
+         wl-clipboard cliphist wlsunset swayidle ttf-dejavu ttf-dejavu-nerd)
 makedepends=(git libdrm wayland-protocols)
 optdepends=('emacs: editor binding (MOD+e)'
             'firefox: browser binding (MOD+w)')
