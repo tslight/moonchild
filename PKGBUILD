@@ -1,25 +1,22 @@
 # Maintainer: tslight <tslight@pm.me>
 pkgname=moonchild-git
 _pkgname=moonchild
-pkgver=0.1.r13.g8e1a905
+pkgver=0.1
 pkgrel=1
 pkgdesc='Suckless scrolling Wayland compositor'
 arch=(x86_64)
 url='https://github.com/tslight/moonchild'
 license=(ISC)
-depends=(glibc wlroots0.20 wayland libxkbcommon libinput pixman fcft libpng)
+depends=(glibc wlroots0.20 wayland libxkbcommon libinput pixman fcft libpng
+         foot wmenu waylock wireplumber brightnessctl grim slurp
+         wl-clipboard cliphist wlsunset swayidle)
 makedepends=(git libdrm wayland-protocols)
-optdepends=(foot wmenu waylock wireplumber brightnessctl grim slurp
-            wl-clipboard cliphist wlsunset swayidle)
+optdepends=('emacs: editor binding (MOD+e)'
+            'firefox: browser binding (MOD+w)')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
 source=("git+$url.git")
 sha256sums=(SKIP)
-
-pkgver() {
-	cd "$_pkgname"
-	printf '0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
-}
 
 build() {
 	make -C "$_pkgname" PREFIX=/usr
