@@ -11,9 +11,6 @@ MLIBS   = $(LDFLAGS) `$(PKG_CONFIG) --libs $(PKGS)` -lfcft -lm
 
 all: moonchild
 
-config.h:
-	cp config.def.h $@
-
 moonchild: moonchild.c config.h protocols/wlr-layer-shell-unstable-v1-protocol.h
 	$(CC) $(MCFLAGS) -o $@ moonchild.c $(MLIBS)
 

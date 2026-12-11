@@ -20,9 +20,6 @@ wlroots for the time being...
 
 There's still a long Way to go until we reach the promised Land...
 
-Like other projects proporting to suck less, she is configured by copying
-config.def.h to config.h prior to compiling.
-
 She is designed to be used primarily in monocle mode (although a rudimentary
 split screen mode is available), as a kiosk style scroller. 
 
