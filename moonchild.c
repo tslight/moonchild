@@ -1484,16 +1484,38 @@ drawicon(pixman_image_t *dst, pixman_image_t *ic, int x, int y, int size)
 	pixman_image_composite32(PIXMAN_OP_OVER, ic, NULL, dst, 0, 0, 0, 0, x, y, size, size);
 }
 
-static void
-readbat(const char *file, char *buf, int n)
+static FILE *
+batopen(const char *file)
 {
 	char path[128];
-	FILE *f;
 	snprintf(path, sizeof(path), "/sys/class/power_supply/%s/%s", battery, file);
-	if (!(f = fopen(path, "r")) || !fgets(buf, n, f))
-		buf[0] = '\0';
+	return fopen(path, "r");
+}
+
+/* a number from the battery's sysfs dir, -1 if it's missing */
+static long long
+readbat(const char *file)
+{
+	FILE *f = batopen(file);
+	long long v = -1;
+	if (f && fscanf(f, "%lld", &v) != 1)
+		v = -1;
 	if (f)
 		fclose(f);
+	return v;
+}
+
+/* now/full rather than capacity: some drivers (sbs) report capacity
+ * against the design capacity, which a worn battery never reaches */
+static int
+batpct(void)
+{
+	long long now, full, cap;
+	if (((now = readbat("charge_now")) >= 0 && (full = readbat("charge_full")) > 0)
+			|| ((now = readbat("energy_now")) >= 0 && (full = readbat("energy_full")) > 0))
+		return MIN((now * 100 + full / 2) / full, 100);
+	cap = readbat("capacity");
+	return MIN(cap, 100); /* some report >100 while charging */
 }
 
 /* FNV-1a */
@@ -1715,7 +1737,7 @@ tick(int fd, uint32_t mask, void *data)
 {
 	struct itimerspec next = { .it_value.tv_sec = time(NULL) / 60 * 60 + 60 };
 	Monitor *m;
-	char cap[8], st[16];
+	FILE *f;
 	uint64_t n;
 	int pct, ac, i;
 
@@ -1725,10 +1747,10 @@ tick(int fd, uint32_t mask, void *data)
 	wl_list_for_each(m, &mons, link)
 		if (!m->font)
 			m->fontscale = 0;
-	readbat("capacity", cap, sizeof(cap));
-	readbat("status", st, sizeof(st));
-	pct = *cap ? MIN(atoi(cap), 100) : -1; /* some batteries report >100 while charging */
-	ac = strncmp(st, "Discharging", 11) != 0;
+	pct = batpct();
+	ac = !(f = batopen("status")) || fgetc(f) != 'D'; /* only Discharging starts with D */
+	if (f)
+		fclose(f);
 	if (pct >= 0 && !(ac && pct > bathide))
 		snprintf(bat, sizeof(bat), "%d%%%s", pct, ac ? batcharging : "");
 	else
