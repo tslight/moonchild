@@ -24,7 +24,8 @@ static const MonitorRule monrules[] = {
 	{ NULL, 0 },
 };
 /* keyboard: NULL fields fall back to XKB_DEFAULT_* environment variables */
-static const struct xkb_rule_names xkb_rules = { 0 };
+static const struct xkb_rule_names xkb_rules = { .layout = "gb", .model = "pc105",
+	.options = "terminate:ctrl_alt_bksp" };
 static const int repeat_rate       = 25;
 static const int repeat_delay      = 600;
 /* touchpad */

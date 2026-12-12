@@ -2095,11 +2095,16 @@ keypress(struct wl_listener *l, void *data)
 		return;
 	}
 	n = xkb_state_key_get_syms(k->kb->xkb_state, code, &syms);
-	for (i = 0; pressed && session && i < n; i++)
-		if (syms[i] >= XKB_KEY_XF86Switch_VT_1 && syms[i] <= XKB_KEY_XF86Switch_VT_12) {
+	for (i = 0; pressed && i < n; i++) {
+		if (session && syms[i] >= XKB_KEY_XF86Switch_VT_1 && syms[i] <= XKB_KEY_XF86Switch_VT_12) {
 			wlr_session_change_vt(session, syms[i] - XKB_KEY_XF86Switch_VT_1 + 1);
 			return;
 		}
+		if (syms[i] == XKB_KEY_Terminate_Server && !locked) {
+			quit(NULL);
+			return;
+		}
+	}
 	/* bindings match the unshifted keysym, so MOD|SHIFT+1 is XKB_KEY_1 */
 	n = xkb_keymap_key_get_syms_by_level(k->kb->keymap, code,
 		xkb_state_key_get_layout(k->kb->xkb_state, code), 0, &syms);
