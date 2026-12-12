@@ -133,7 +133,7 @@ typedef struct {
 
 typedef struct {
 	int y0, y1, ws;
-	Client *c; /* NULL for a workspace */
+	Client *c; /* NULL for a workspace, or the clock if ws < 0 */
 } Hit;
 
 typedef struct Icon {
@@ -152,6 +152,7 @@ typedef struct {
 /* function declarations */
 static void cycle(const Arg *arg);
 static void displayoff(const Arg *arg);
+static void caffeinate(const Arg *arg);
 static void focusorspawn(const Arg *arg);
 static void focusstep(const Arg *arg);
 static void killclient(const Arg *arg);
@@ -225,6 +226,7 @@ static int gesturedrop;         /* this pinch or hold woke the displays */
 static uint32_t swallowed;      /* buttons whose release is dropped, by code & 31 */
 static int cycling, cycleidx; /* alt-tab switcher */
 static int asleep;              /* displays off */
+static int caffeine;            /* inhibit idle */
 static int lockpending;         /* locked not yet sent */
 static struct wlr_idle_notifier_v1 *idle;
 static struct wlr_idle_inhibit_manager_v1 *inhibitmgr;
@@ -1568,6 +1570,7 @@ drawbar(Monitor *m)
 	hash = fnv(hash, &m->m, sizeof(m->m));
 	hash = fnv(hash, bat, sizeof(bat));
 	hash = fnv(hash, clk, sizeof(clk));
+	hash = fnv(hash, &caffeine, sizeof(caffeine));
 	if (hash == m->barhash)
 		return;
 	m->barhash = hash;
@@ -1585,8 +1588,11 @@ drawbar(Monitor *m)
 			fillrect(img, batcol->bg, pad / 2, y - pad / 4, bw - pad, f->height + pad / 2);
 		y += pad / 2 + drawline(img, f, bw, y, bat, batcol ? batcol->fg : statusfg);
 	}
+	if (caffeine)
+		fillrect(img, selbg, pad / 2, y - pad / 4, bw - pad, (int)LENGTH(clockfmt) * f->height + pad / 2);
+	m->hits[m->nhits++] = (Hit){ y, bh, -1, NULL };
 	for (i = 0; i < (int)LENGTH(clockfmt); i++)
-		y += drawline(img, f, bw, y, clk[i], statusfg);
+		y += drawline(img, f, bw, y, clk[i], caffeine ? selfg : statusfg);
 
 	/* top: the current workspace and any with windows */
 	y = 0;
@@ -1790,6 +1796,8 @@ barclick(Monitor *m, double ly)
 		selmon = m;
 		if (m->hits[i].c)
 			focus(m->hits[i].c);
+		else if (m->hits[i].ws < 0)
+			caffeinate(NULL);
 		else if (m->hits[i].ws != m->ws)
 			view(&(Arg){ .i = m->hits[i].ws });
 		else
@@ -1874,7 +1882,7 @@ checkidle(void)
 	Client *c;
 	int on = 0;
 
-	if (!locked && !asleep)
+	if (!locked && !asleep && !(on = caffeine))
 		wl_list_for_each(in, &inhibitmgr->inhibitors, link) {
 			s = wlr_surface_get_root_surface(in->surface);
 			while ((p = wlr_xdg_popup_try_from_wlr_surface(s)) && p->parent)
@@ -2027,6 +2035,13 @@ togglefullscreen(const Arg *arg)
 	Client *c = selclient();
 	if (c)
 		setfullscreen(c, !c->fullscreen);
+}
+
+static void
+caffeinate(const Arg *arg)
+{
+	caffeine = !caffeine;
+	redraw();
 }
 
 static void
