@@ -1,2 +1,5 @@
 moonchild
+moonchild-*.pkg.tar.zst
+moonchild/
+pkg/
 protocols/*-protocol.h

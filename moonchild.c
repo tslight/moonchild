@@ -162,7 +162,6 @@ static void tag(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
 static void togglesplit(const Arg *arg);
 static void view(const Arg *arg);
-static void viewprev(const Arg *arg);
 static void wsstep(const Arg *arg);
 
 #include "config.h"
@@ -1765,13 +1764,14 @@ tick(int fd, uint32_t mask, void *data)
 	return 0;
 }
 
+/* the bar's monitor if the bar is on top at x, y: not under a fullscreen window */
 static Monitor *
 barat(double x, double y)
 {
+	struct wlr_scene_node *n = wlr_scene_node_at(&scene->tree.node, x, y, NULL, NULL);
 	Monitor *m;
 	wl_list_for_each(m, &mons, link)
-		if (x >= m->m.x && x < m->m.x + barwidth
-				&& y >= m->m.y && y < m->m.y + m->m.height)
+		if (n == &m->bar->node)
 			return m;
 	return NULL;
 }
@@ -2053,13 +2053,7 @@ view(const Arg *arg)
 	focus(selmon->cur[ws]);
 }
 
-static void
-viewprev(const Arg *arg)
-{
-	if (selmon)
-		view(&(Arg){ .i = selmon->prevws });
-}
-
+/* 0 goes back to the previous workspace, as view() does for the current one */
 static void
 wsstep(const Arg *arg)
 {
@@ -2535,6 +2529,19 @@ outputrequeststate(struct wl_listener *l, void *data)
 	wlr_output_commit_state(m->output, ev->state);
 }
 
+/* to adopts from's windows, from NULL meaning none; each one can show a workspace */
+static void
+movemon(Monitor *from, Monitor *to)
+{
+	Client *c;
+	wl_list_for_each(c, &clients, link)
+		if (c->mon == from) {
+			c->mon = to;
+			if (to && !to->cur[c->ws])
+				to->cur[c->ws] = c;
+		}
+}
+
 static void
 outputdestroy(struct wl_listener *l, void *data)
 {
@@ -2557,12 +2564,7 @@ outputdestroy(struct wl_listener *l, void *data)
 	wl_list_remove(&m->link);
 	if (!wl_list_empty(&mons))
 		other = wl_container_of(mons.next, other, link);
-	wl_list_for_each(c, &clients, link)
-		if (c->mon == m) {
-			c->mon = other;
-			if (other && !other->cur[c->ws])
-				other->cur[c->ws] = c;
-		}
+	movemon(m, other);
 	wl_list_for_each(c, &dialogs, link)
 		if (c->mon == m)
 			c->mon = other;
@@ -2585,7 +2587,6 @@ createmon(struct wl_listener *l, void *data)
 	struct wlr_output_state state;
 	struct wlr_output_layout_output *lo;
 	Monitor *m;
-	Client *c;
 
 	if (!wlr_output_init_render(o, alloc, drw))
 		return;
@@ -2613,12 +2614,7 @@ createmon(struct wl_listener *l, void *data)
 	wl_list_insert(mons.prev, &m->link);
 	if (!selmon)
 		selmon = m;
-	wl_list_for_each(c, &clients, link)
-		if (!c->mon) {
-			c->mon = m;
-			if (!m->cur[c->ws])
-				m->cur[c->ws] = c;
-		}
+	movemon(NULL, m);
 	lo = wlr_output_layout_add_auto(output_layout, o);
 	wlr_scene_output_layout_add_output(scene_layout, lo, wlr_scene_output_create(scene, o));
 	focus(selclient());

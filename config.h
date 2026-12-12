@@ -77,7 +77,7 @@ static const Key keys[] = {
 	{ MODKEY|CTRL,   XKB_KEY_h,                 movestep,      { .i = -1 } },
 	{ MODKEY,        XKB_KEY_j,                 wsstep,        { .i = +1 } },
 	{ MODKEY,        XKB_KEY_k,                 wsstep,        { .i = -1 } },
-	{ MODKEY,        XKB_KEY_Tab,               viewprev,      { 0 } },
+	{ MODKEY,        XKB_KEY_Tab,               wsstep,        { .i = 0 } }, /* previous */
 	{ MODKEY,        XKB_KEY_space,             spawn,         SHCMD("wmenu-run " MENUARGS) },
 	{ MODKEY,        XKB_KEY_v,                 spawn,         SHCMD("cliphist list | wmenu -l 10 -p clipboard " MENUARGS " | cliphist decode | wl-copy") },
 	{ MODKEY|ALT,    XKB_KEY_l,                 spawn,         SHCMD(LOCKCMD) },

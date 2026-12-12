@@ -3,3 +3,4 @@ Name=moonchild
 Comment=Suckless Scrolling Butterfly Net
 Exec=moonchild
 Type=Application
+DesktopNames=moonchild
