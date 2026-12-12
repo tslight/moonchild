@@ -1056,6 +1056,7 @@ unlocknotify(struct wl_listener *l, void *data)
 	endlock();
 	locked = 0;
 	wlr_scene_node_set_enabled(&lockbg->node, false);
+	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 	focus(selclient());
 }
 
@@ -1122,7 +1123,7 @@ newlock(struct wl_listener *l, void *data)
 	wlr_scene_node_set_enabled(&lockbg->node, true);
 	wlr_seat_pointer_end_grab(seat);
 	wlr_seat_pointer_clear_focus(seat);
-	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+	wlr_cursor_unset_image(cursor);
 	refocus();
 	LISTEN(&lock->events.new_surface, &lock_newsurf, newlocksurface);
 	LISTEN(&lock->events.unlock, &lock_unlock, unlocknotify);
@@ -2265,7 +2266,8 @@ motionnotify(uint32_t time)
 		return; /* a press and its release go to the same surface */
 	}
 	if (!(surface = surfaceat(cursor->x, cursor->y, &sx, &sy))) {
-		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+		if (!locked)
+			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 		wlr_seat_pointer_notify_clear_focus(seat);
 		return;
 	}
@@ -2428,7 +2430,7 @@ static void
 setcursor(struct wl_listener *l, void *data)
 {
 	struct wlr_seat_pointer_request_set_cursor_event *ev = data;
-	if (ev->seat_client == seat->pointer_state.focused_client)
+	if (!locked && ev->seat_client == seat->pointer_state.focused_client)
 		wlr_cursor_set_surface(cursor, ev->surface, ev->hotspot_x, ev->hotspot_y);
 }
 
@@ -2436,7 +2438,7 @@ static void
 setcursorshape(struct wl_listener *l, void *data)
 {
 	struct wlr_cursor_shape_manager_v1_request_set_shape_event *ev = data;
-	if (ev->seat_client == seat->pointer_state.focused_client)
+	if (!locked && ev->seat_client == seat->pointer_state.focused_client)
 		wlr_cursor_set_xcursor(cursor, cursor_mgr, wlr_cursor_shape_v1_name(ev->shape));
 }
 
