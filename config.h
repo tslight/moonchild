@@ -51,9 +51,9 @@ static const int swipenatural      = 1; /* content follows fingers */
 	{ MODKEY|CTRL, KEY, tag,  { .i = N } }
 
 /* focusorspawn: first element is the app_id to match, the rest is argv */
-static const char *termcmd[] = { "foot",    "foot",    NULL };
-static const char *editcmd[] = { "emacs",   "emacs",   NULL };
-static const char *wwwcmd[]  = { "firefox", "firefox", NULL };
+static const char *termcmd[] = { "foot",      "foot",      NULL };
+static const char *editcmd[] = { "emacs",     "emacs",     NULL };
+static const char *wwwcmd[]  = { "librewolf", "librewolf", NULL };
 
 /* commands run at startup, via /bin/sh -c */
 static const char *autostart[] = {

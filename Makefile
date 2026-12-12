@@ -4,10 +4,18 @@ PREFIX  = /usr/local
 PKG_CONFIG = pkg-config
 PKGS    = wlroots-0.20 wayland-server xkbcommon libinput pixman-1 libdrm libpng
 
-MCFLAGS = -Iprotocols -std=c11 -pedantic -Wall -Wextra -Wno-unused-parameter -O2 \
+# DEBUG=1 make: symbols and debugger-friendly optimisation; the default is stripped -O2
+ifdef DEBUG
+OPT     = -Og -g
+else
+OPT     = -O2
+STRIP   = -s
+endif
+
+MCFLAGS = -Iprotocols -std=c11 -pedantic -Wall -Wextra -Wno-unused-parameter $(OPT) \
           -D_POSIX_C_SOURCE=200809L -DWLR_USE_UNSTABLE -DVERSION=\"$(VERSION)\" \
           `$(PKG_CONFIG) --cflags $(PKGS)` $(CPPFLAGS) $(CFLAGS)
-MLIBS   = $(LDFLAGS) `$(PKG_CONFIG) --libs $(PKGS)` -lfcft -lm
+MLIBS   = $(STRIP) $(LDFLAGS) `$(PKG_CONFIG) --libs $(PKGS)` -lfcft -lm
 
 all: moonchild
 

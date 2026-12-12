@@ -12,7 +12,7 @@ depends=(glibc wlroots0.20 wayland libxkbcommon libinput pixman fcft libpng
          wl-clipboard cliphist wlsunset swayidle ttf-dejavu ttf-dejavu-nerd)
 makedepends=(git libdrm wayland-protocols)
 optdepends=('emacs: editor binding (MOD+e)'
-            'firefox: browser binding (MOD+w)')
+            'librewolf: browser binding (MOD+w)')
 provides=("$_pkgname")
 conflicts=("$_pkgname")
 options=(!debug)
