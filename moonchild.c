@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <libinput.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -173,14 +174,14 @@ struct Monitor {
 	struct wl_list link;
 	struct wlr_output *output;
 	struct wlr_scene_buffer *bar;
-	struct fcft_font *font, *barfont; /* switcher, bar */
+	struct fcft_font *font;
 	float fontscale;
 	uint64_t barhash;
 	struct wlr_box m, w; /* whole monitor, window area (logical) */
 	int ws, prevws;
-	Client *cur[LENGTH(wsnames)]; /* visible client per workspace */
-	int split[LENGTH(wsnames)];   /* also show the previously focused one */
-	Hit hits[LENGTH(wsnames) + 64];
+	Client *cur[NWS]; /* visible client per workspace */
+	int split[NWS];   /* also show the previously focused one */
+	Hit hits[NWS + 64];
 	int nhits;
 	struct wlr_session_lock_surface_v1 *locksurf;
 	struct wlr_scene_tree *locktree;
@@ -199,6 +200,8 @@ static struct wlr_backend *backend;
 static struct wlr_session *session;
 static struct wlr_renderer *drw;
 static struct wlr_allocator *alloc;
+static struct wlr_compositor *compositor;
+static struct wl_listener gpulost;
 static struct wlr_scene *scene;
 static struct wlr_scene_tree *layers[NLayers];
 static struct wlr_scene_output_layout *scene_layout;
@@ -221,6 +224,7 @@ static struct wl_listener lock_newsurf, lock_unlock, lock_destroy;
 static int locked;
 static Monitor *selmon;
 static int nkeyboards;
+static struct xkb_keymap *keymap; /* shared: the seat resends it whenever the pointer changes */
 static int swiping;             /* 0 not ours, 1 ours, 2 ours and done */
 static int gesturedrop;         /* this pinch or hold woke the displays */
 static uint32_t swallowed;      /* buttons whose release is dropped, by code & 31 */
@@ -235,6 +239,7 @@ static struct wl_listener statics[32]; /* removed at exit: wlroots asserts on le
 static int nstatics;
 static uint32_t cyclemods, keymods;
 static double swipedx, swipedy;
+static double grabx, graby; /* layout origin of the pointer focus */
 static char bat[16]; /* battery, read once a minute */
 static const BatColor *batcol; /* NULL: statusfg on barbg */
 static Icon *icons;        /* cache, by app_id and pixel size */
@@ -453,7 +458,7 @@ place(Client *c)
 		x += (b.width - g->width) / 2;
 		y += (b.height - g->height) / 2;
 	}
-	wlr_scene_node_set_position(&c->scene->node, x - g->x, y - g->y);
+	wlr_scene_node_set_position(&c->scene->node, x, y);
 }
 
 static void
@@ -539,6 +544,8 @@ refocus(void)
 	} else if (c) {
 		s = top(c)->xdg->base->surface;
 	}
+	if (locked || (s != seat->keyboard_state.focused_surface && !seat->drag))
+		wlr_seat_keyboard_end_grab(seat); /* a menu's grab would keep the keyboard */
 	if (!s)
 		wlr_seat_keyboard_notify_clear_focus(seat);
 	else if (kb)
@@ -630,7 +637,7 @@ mapnotify(struct wl_listener *l, void *data)
 			floating(c);
 		wl_list_insert(&dialogs, &c->link);
 		wlr_scene_node_reparent(&c->scene->node, layers[LyrDialog]);
-		if (root(p) == selclient())
+		if (root(p) == s)
 			focus(p);
 		else
 			arrange(c->mon);
@@ -772,6 +779,8 @@ destroynotify(struct wl_listener *l, void *data)
 	wl_list_remove(&c->flink);
 	if (c->deco) /* a crashed client's toplevel can go first */
 		decodestroy(&c->deco_destroy, NULL);
+	c->xdg->base->data = NULL;
+	wlr_scene_node_destroy(&c->scene->node);
 	free(c);
 }
 
@@ -811,8 +820,11 @@ unconstrain(Popup *pp)
 	while (root->node.parent->node.parent != &scene->tree)
 		root = root->node.parent;
 	wlr_scene_node_coords(&root->node, &lx, &ly);
-	if ((c = root->node.data))
+	if ((c = root->node.data)) {
 		box = c->mon ? clientbox(c) : (struct wlr_box){ 0 };
+		lx -= c->xdg->base->geometry.x;
+		ly -= c->xdg->base->geometry.y;
+	}
 	else if ((o = wlr_output_layout_output_at(output_layout, lx, ly)) && o->data)
 		box = ((Monitor *)o->data)->m;
 	else
@@ -840,7 +852,8 @@ popupcommitnotify(struct wl_listener *l, void *data)
 	lp = wlr_layer_surface_v1_try_from_wlr_surface(p->parent);
 	if (!(pp->parent = xp ? xp->data : lp && lp->data ? ((LayerSurface *)lp->data)->popups : NULL))
 		return;
-	p->base->data = wlr_scene_xdg_surface_create(pp->parent, p->base);
+	if (!p->base->data)
+		p->base->data = wlr_scene_xdg_surface_create(pp->parent, p->base);
 	unconstrain(pp);
 }
 
@@ -856,6 +869,7 @@ static void
 popupdestroy(struct wl_listener *l, void *data)
 {
 	Popup *pp = wl_container_of(l, pp, destroy);
+	pp->p->base->data = NULL; /* the tree may go with its parent's */
 	wl_list_remove(&pp->commit.link);
 	wl_list_remove(&pp->reposition.link);
 	wl_list_remove(&pp->destroy.link);
@@ -907,13 +921,13 @@ arrangelayers(Monitor *m)
 
 	if (!m)
 		return;
-	full = m->m;
-	full.x += barwidth;
-	full.width = MAX(1, full.width - barwidth);
-	usable = full;
+	usable = full = m->m;
+	usable.x += barwidth;
+	usable.width = MAX(1, usable.width - barwidth);
 	for (i = LENGTH(lyrmap) - 1; i >= 0; i--)
 		wl_list_for_each(l, &layersurfs, link) {
-			if (l->mon != m || (int)l->ls->current.layer != i || !l->ls->initialized)
+			if (l->mon != m || (int)l->ls->current.layer != i || !l->ls->initialized
+					|| (l->ls->configured && !l->ls->surface->mapped))
 				continue;
 			wlr_scene_layer_surface_v1_configure(l->scene, &full, &usable);
 			wlr_scene_node_set_position(&l->popups->node,
@@ -1106,7 +1120,6 @@ newlock(struct wl_listener *l, void *data)
 	if (cycling)
 		cycleend(0);
 	wlr_scene_node_set_enabled(&lockbg->node, true);
-	wlr_seat_keyboard_end_grab(seat); /* a menu's grab would keep the keyboard */
 	wlr_seat_pointer_end_grab(seat);
 	wlr_seat_pointer_clear_focus(seat);
 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
@@ -1163,18 +1176,7 @@ utf8next(const char **s)
 	return cp;
 }
 
-static int
-textwidth(struct fcft_font *f, const char *s)
-{
-	const struct fcft_glyph *g;
-	int w = 0;
-	while (*s)
-		if ((g = fcft_rasterize_char_utf32(f, utf8next(&s), FCFT_SUBPIXEL_NONE)))
-			w += g->advance.x;
-	return w;
-}
-
-/* returns the end x */
+/* returns the end x; with no img it only measures */
 static int
 drawtext(pixman_image_t *img, struct fcft_font *f, int x, int y, int maxx,
 	const char *s, uint32_t col)
@@ -1188,9 +1190,10 @@ drawtext(pixman_image_t *img, struct fcft_font *f, int x, int y, int maxx,
 			continue;
 		if (x + g->advance.x > maxx)
 			break;
-		pixman_image_composite32(PIXMAN_OP_OVER, g->is_color_glyph ? g->pix : fg,
-			g->is_color_glyph ? NULL : g->pix, img, 0, 0, 0, 0,
-			x + g->x, y + f->ascent - g->y, g->width, g->height);
+		if (img)
+			pixman_image_composite32(PIXMAN_OP_OVER, g->is_color_glyph ? g->pix : fg,
+				g->is_color_glyph ? NULL : g->pix, img, 0, 0, 0, 0,
+				x + g->x, y + f->ascent - g->y, g->width, g->height);
 		x += g->advance.x;
 	}
 	pixman_image_unref(fg);
@@ -1200,7 +1203,7 @@ drawtext(pixman_image_t *img, struct fcft_font *f, int x, int y, int maxx,
 static int
 drawline(pixman_image_t *img, struct fcft_font *f, int w, int y, const char *s, uint32_t col)
 {
-	drawtext(img, f, MAX(0, (w - textwidth(f, s)) / 2), y, w, s, col);
+	drawtext(img, f, MAX(0, (w - drawtext(NULL, f, 0, 0, INT_MAX, s, 0)) / 2), y, w, s, col);
 	return f->height;
 }
 
@@ -1236,10 +1239,8 @@ monfont(Monitor *m)
 	if (m->fontscale == s)
 		return m->font;
 	fcft_destroy(m->font); /* NULL-safe */
-	fcft_destroy(m->barfont);
 	snprintf(attr, sizeof(attr), "dpi=%d", (int)roundf(96 * s));
 	m->font = fcft_from_name(LENGTH(fonts), fonts, attr);
-	m->barfont = fcft_from_name(LENGTH(barfonts), barfonts, attr);
 	m->fontscale = s;
 	return m->font;
 }
@@ -1409,13 +1410,9 @@ loadpng(const char *path, int size)
 		px[i] = a << 24 | ((px[i] >> 16 & 0xff) * a / 255) << 16
 			| ((px[i] >> 8 & 0xff) * a / 255) << 8 | (px[i] & 0xff) * a / 255;
 	}
-	src = pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, px, w * 4);
-	if (!src || !(dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, size, size, NULL, size * 4))) {
-		if (src)
-			pixman_image_unref(src);
-		free(px);
-		return NULL;
-	}
+	if (!(src = pixman_image_create_bits(PIXMAN_a8r8g8b8, w, h, px, w * 4))
+			|| !(dst = pixman_image_create_bits(PIXMAN_a8r8g8b8, size, size, NULL, size * 4)))
+		die("out of memory");
 	scale = (double)MAX(w, h) / size;
 	pixman_transform_init_scale(&t, pixman_double_to_fixed(scale), pixman_double_to_fixed(scale));
 	pixman_image_set_transform(src, &t);
@@ -1474,7 +1471,8 @@ icon(Client *c, int size)
 	snprintf(name, sizeof(name), "%s", (p = strrchr(id, '.')) && p[1] ? p + 1 : id);
 	for (p = name; *p; p++)
 		*p = tolower((unsigned char)*p);
-	if (iconfile(id, size, path, sizeof(path)) || iconfile(name, size, path, sizeof(path)))
+	if (iconfile(id, size, path, sizeof(path))
+			|| (strcmp(name, id) && iconfile(name, size, path, sizeof(path))))
 		ic->img = loadpng(path, size);
 	return ic->img;
 }
@@ -1534,24 +1532,24 @@ drawbar(Monitor *m)
 {
 	float s = m->output->scale;
 	int bw = (int)ceilf(barwidth * s), bh = (int)ceilf(m->m.height * s);
-	int pad = (int)(barpad * s), y, bottom, i, occupied[LENGTH(wsnames)] = { 0 };
+	int pad = (int)(barpad * s), y, bottom, i, occupied[NWS] = { 0 };
 	int isz = bw - 2 * pad, th = isz + pad / 2, gap = pad / 2, ntasks = 0, span;
 	char clk[LENGTH(clockfmt)][32] = { { 0 } }, lb[LABELSZ];
 	uint64_t hash = 0xcbf29ce484222325ULL;
-	time_t now = time(NULL);
-	struct tm *tm = localtime(&now);
+	struct timespec now;
 	struct fcft_font *f;
 	pixman_image_t *img;
 	Client *c;
 	Buf *b;
 
-	if (bw <= 0 || bh <= 0 || !monfont(m)) {
+	if (bw <= 0 || bh <= 0 || !(f = monfont(m))) {
 		m->nhits = 0;
 		m->barhash = 0;
 		return;
 	}
+	clock_gettime(CLOCK_REALTIME, &now); /* time() can lag the timerfd */
 	for (i = 0; i < (int)LENGTH(clockfmt); i++)
-		strftime(clk[i], sizeof(clk[i]), clockfmt[i], tm);
+		strftime(clk[i], sizeof(clk[i]), clockfmt[i], localtime(&now.tv_sec));
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon != m)
 			continue;
@@ -1580,7 +1578,6 @@ drawbar(Monitor *m)
 	m->nhits = 0;
 
 	/* bottom: battery, then the clock */
-	f = m->barfont ? m->barfont : m->font;
 	bottom = y = bh - (int)LENGTH(clockfmt) * f->height
 		- (*bat ? f->height + pad / 2 : 0);
 	if (*bat) {
@@ -1729,18 +1726,19 @@ cycleend(int commit)
 
 	cycling = 0;
 	redraw();
-	if (!c || !c->mon)
+	if (!commit)
 		return;
 	/* leave+enter so the app forgets the alt press it saw */
 	wlr_seat_keyboard_notify_clear_focus(seat);
-	focus(c);
+	focus(c ? c : selclient());
 }
 
 /* a wall-clock timer, so the clock is right straight after a suspend */
 static int
 tick(int fd, uint32_t mask, void *data)
 {
-	struct itimerspec next = { .it_value.tv_sec = time(NULL) / 60 * 60 + 60 };
+	struct itimerspec next = { 0 };
+	struct timespec now;
 	Monitor *m;
 	FILE *f;
 	uint64_t n;
@@ -1748,6 +1746,8 @@ tick(int fd, uint32_t mask, void *data)
 
 	while (read(fd, &n, sizeof(n)) > 0)
 		;
+	clock_gettime(CLOCK_REALTIME, &now);
+	next.it_value.tv_sec = now.tv_sec / 60 * 60 + 60;
 	timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &next, NULL);
 	wl_list_for_each(m, &mons, link)
 		if (!m->font)
@@ -1793,11 +1793,13 @@ barclick(Monitor *m, double ly)
 	for (i = 0; i < m->nhits; i++) {
 		if (y < m->hits[i].y0 || y >= m->hits[i].y1)
 			continue;
+		if (m->hits[i].ws < 0) {
+			caffeinate(NULL);
+			return;
+		}
 		selmon = m;
 		if (m->hits[i].c)
 			focus(m->hits[i].c);
-		else if (m->hits[i].ws < 0)
-			caffeinate(NULL);
 		else if (m->hits[i].ws != m->ws)
 			view(&(Arg){ .i = m->hits[i].ws });
 		else
@@ -1882,7 +1884,7 @@ checkidle(void)
 	Client *c;
 	int on = 0;
 
-	if (!locked && !asleep && !(on = caffeine))
+	if (!(on = caffeine) && !locked && !asleep)
 		wl_list_for_each(in, &inhibitmgr->inhibitors, link) {
 			s = wlr_surface_get_root_surface(in->surface);
 			while ((p = wlr_xdg_popup_try_from_wlr_surface(s)) && p->parent)
@@ -2100,7 +2102,7 @@ keypress(struct wl_listener *l, void *data)
 	xkb_keycode_t code = ev->keycode + 8;
 	int pressed = ev->state == WL_KEYBOARD_KEY_STATE_PRESSED;
 	const xkb_keysym_t *syms;
-	int n, i, handled = 0;
+	int n, i, handled;
 	size_t j;
 
 	keymods = CLEANMASK(wlr_keyboard_get_modifiers(k->kb));
@@ -2124,32 +2126,19 @@ keypress(struct wl_listener *l, void *data)
 	n = xkb_keymap_key_get_syms_by_level(k->kb->keymap, code,
 		xkb_state_key_get_layout(k->kb->xkb_state, code), 0, &syms);
 
-	if (cycling) {
-		for (i = 0; i < n; i++) {
-			if (pressed && syms[i] == XKB_KEY_Escape) {
-				cycleend(0);
-				return;
-			}
-			if (!pressed && (modmask(syms[i]) & cyclemods)) {
-				cycleend(1); /* swallowed: the app never sees a lone alt */
-				return;
-			}
-			for (j = 0; pressed && j < LENGTH(keys); j++)
-				if (keys[j].func == cycle && syms[i] == keys[j].keysym
-						&& keymods == keys[j].mod)
-					cycle(&keys[j].arg);
-		}
-		if (pressed)
+	/* cycling: only cycle runs, presses are swallowed; locked: only unmodified bindings */
+	handled = cycling && pressed;
+	for (i = 0; i < n; i++) {
+		if (cycling && (pressed ? syms[i] == XKB_KEY_Escape : (modmask(syms[i]) & cyclemods) != 0)) {
+			cycleend(!pressed); /* swallowed: the app never sees a lone alt */
 			return;
-	} else if (pressed) {
-		/* when locked, only unmodified bindings (media keys) run */
-		for (i = 0; i < n; i++)
-			for (j = 0; j < LENGTH(keys); j++)
-				if (syms[i] == keys[j].keysym && keymods == keys[j].mod
-						&& (!locked || !keys[j].mod)) {
-					keys[j].func(&keys[j].arg);
-					handled = 1;
-				}
+		}
+		for (j = 0; pressed && j < LENGTH(keys); j++)
+			if (syms[i] == keys[j].keysym && keymods == keys[j].mod
+					&& (cycling ? keys[j].func == cycle : !locked || !keys[j].mod)) {
+				keys[j].func(&keys[j].arg);
+				handled = 1;
+			}
 	}
 	if (!handled) {
 		wlr_seat_set_keyboard(seat, k->kb);
@@ -2191,20 +2180,10 @@ static void
 createkeyboard(struct wlr_input_device *dev)
 {
 	struct wlr_keyboard *kb = wlr_keyboard_from_input_device(dev);
-	struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	struct xkb_keymap *keymap;
-	Keyboard *k;
+	Keyboard *k = ecalloc(1, sizeof(*k));
 
-	if (!ctx)
-		die("cannot create xkb context");
-	if (!(keymap = xkb_keymap_new_from_names(ctx, &xkb_rules, XKB_KEYMAP_COMPILE_NO_FLAGS))
-			&& !(keymap = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS)))
-		die("cannot compile keymap");
-	k = ecalloc(1, sizeof(*k));
 	k->kb = kb;
 	wlr_keyboard_set_keymap(kb, keymap);
-	xkb_keymap_unref(keymap);
-	xkb_context_unref(ctx);
 	wlr_keyboard_set_repeat_info(kb, repeat_rate, repeat_delay);
 	LISTEN(&kb->events.modifiers, &k->modifiers, keymodifiers);
 	LISTEN(&kb->events.key, &k->key, keypress);
@@ -2281,11 +2260,17 @@ motionnotify(uint32_t time)
 		time = now.tv_sec * 1000 + now.tv_nsec / 1000000;
 	}
 	wlr_scene_node_set_position(&layers[LyrDrag]->node, (int)cursor->x, (int)cursor->y);
+	if (seat->pointer_state.button_count && seat->pointer_state.focused_surface && !seat->drag) {
+		wlr_seat_pointer_notify_motion(seat, time, cursor->x - grabx, cursor->y - graby);
+		return; /* a press and its release go to the same surface */
+	}
 	if (!(surface = surfaceat(cursor->x, cursor->y, &sx, &sy))) {
 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
-		wlr_seat_pointer_clear_focus(seat);
+		wlr_seat_pointer_notify_clear_focus(seat);
 		return;
 	}
+	grabx = cursor->x - sx;
+	graby = cursor->y - sy;
 	wlr_seat_pointer_notify_enter(seat, surface, sx, sy);
 	wlr_seat_pointer_notify_motion(seat, time, sx, sy);
 }
@@ -2501,7 +2486,10 @@ monscale(struct wlr_output *o)
 				return monrules[i].scale;
 			break;
 		}
-	if (!mode || o->phys_width <= 0)
+	/* some TVs and projectors give an aspect ratio, not a size */
+	if (!mode || o->phys_width <= 0 || ((o->phys_width == 16 || o->phys_width == 160
+			|| o->phys_width == 1600) && (o->phys_height * 16 == o->phys_width * 9
+			|| o->phys_height * 16 == o->phys_width * 10)))
 		return 1;
 	/* 120dpi per unit of scale, rounded to a quarter: 220dpi laptop -> 1.75 */
 	dpi = mode->width / (o->phys_width / 25.4);
@@ -2592,7 +2580,6 @@ outputdestroy(struct wl_listener *l, void *data)
 		selmon = other;
 	wlr_scene_node_destroy(&m->bar->node);
 	fcft_destroy(m->font);
-	fcft_destroy(m->barfont);
 	free(m);
 	arrange(other);
 	focus(selclient());
@@ -2641,10 +2628,34 @@ createmon(struct wl_listener *l, void *data)
 }
 
 /* setup and main */
+/* after a GPU reset the old renderer is dead: swap in a new one */
+static void
+gpureset(struct wl_listener *l, void *data)
+{
+	struct wlr_renderer *odrw = drw;
+	struct wlr_allocator *oalloc = alloc;
+	Monitor *m;
+
+	if (!(drw = wlr_renderer_autocreate(backend))
+			|| !(alloc = wlr_allocator_autocreate(backend, drw)))
+		die("cannot recreate renderer");
+	wl_list_remove(&gpulost.link);
+	LISTEN(&drw->events.lost, &gpulost, gpureset);
+	wlr_compositor_set_renderer(compositor, drw);
+	wl_list_for_each(m, &mons, link) {
+		wlr_output_init_render(m->output, alloc, drw);
+		m->barhash = 0; /* the bar's texture belonged to the old renderer */
+	}
+	redraw();
+	wlr_allocator_destroy(oalloc);
+	wlr_renderer_destroy(odrw);
+}
+
 static void
 setup(void)
 {
 	struct wlr_xdg_shell *xdg_shell;
+	struct xkb_context *ctx;
 	int i;
 
 	if (!(dpy = wl_display_create()))
@@ -2660,6 +2671,7 @@ setup(void)
 	wlr_renderer_init_wl_display(drw, dpy);
 	if (!(alloc = wlr_allocator_autocreate(backend, drw)))
 		die("cannot create allocator");
+	LISTEN(&drw->events.lost, &gpulost, gpureset);
 
 	scene = wlr_scene_create();
 	for (i = 0; i < NLayers; i++)
@@ -2667,7 +2679,6 @@ setup(void)
 	switcher = wlr_scene_buffer_create(layers[LyrSwitcher], NULL);
 	lockbg = wlr_scene_rect_create(layers[LyrLock], 1, 1, (float[4]){ 0, 0, 0, 1 });
 	wlr_scene_node_set_enabled(&lockbg->node, false);
-	wlr_scene_node_set_enabled(&switcher->node, false);
 	output_layout = wlr_output_layout_create(dpy);
 	scene_layout = wlr_scene_attach_output_layout(scene, output_layout);
 	wl_list_init(&mons);
@@ -2678,7 +2689,7 @@ setup(void)
 	LISTEN_STATIC(&backend->events.new_output, createmon);
 	LISTEN_STATIC(&output_layout->events.change, updatemons);
 
-	wlr_compositor_create(dpy, 6, drw);
+	compositor = wlr_compositor_create(dpy, 6, drw);
 	wlr_subcompositor_create(dpy);
 	wlr_data_device_manager_create(dpy);
 	wlr_primary_selection_v1_device_manager_create(dpy);
@@ -2729,6 +2740,11 @@ setup(void)
 	LISTEN_STATIC(&cursor->events.hold_end, holdend);
 
 	seat = wlr_seat_create(dpy, "seat0");
+	if (!(ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS))
+			|| (!(keymap = xkb_keymap_new_from_names(ctx, &xkb_rules, XKB_KEYMAP_COMPILE_NO_FLAGS))
+			&& !(keymap = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS))))
+		die("cannot compile keymap");
+	xkb_context_unref(ctx);
 	LISTEN_STATIC(&backend->events.new_input, inputdevice);
 	LISTEN_STATIC(&seat->events.request_set_cursor, setcursor);
 	LISTEN_STATIC(&wlr_cursor_shape_manager_v1_create(dpy, 1)->events.request_set_shape,
@@ -2792,6 +2808,7 @@ main(int argc, char *argv[])
 	wlr_scene_node_destroy(&scene->tree.node);
 	wlr_cursor_destroy(cursor);
 	wlr_xcursor_manager_destroy(cursor_mgr);
+	wl_list_remove(&gpulost.link);
 	wlr_allocator_destroy(alloc);
 	wlr_renderer_destroy(drw);
 	for (i = 0; i < LENGTH(srcs); i++)

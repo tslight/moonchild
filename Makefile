@@ -29,9 +29,8 @@ clean:
 	rm -f moonchild protocols/*-protocol.h
 
 install: moonchild
-	mkdir -p $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/wayland-sessions
-	cp -f moonchild $(DESTDIR)$(PREFIX)/bin
-	cp -f moonchild.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions
+	install -Dm755 moonchild $(DESTDIR)$(PREFIX)/bin/moonchild
+	install -Dm644 moonchild.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions/moonchild.desktop
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/moonchild \

@@ -1,7 +1,6 @@
 static const int barwidth          = 48; /* bar width, logical px */
 static const int barpad            = 8; /* bar padding, logical px */
-static const char *barfonts[]      = { "monospace:size=11:weight=bold" };
-static const char *fonts[]         = { "monospace:size=11:weight=bold" }; /* alt-tab switcher */
+static const char *fonts[]         = { "monospace:size=11:weight=bold" }; /* bar, alt-tab switcher */
 static const uint32_t barbg        = 0x000000ff;
 static const uint32_t barfg        = 0xbbbbbbff;
 static const uint32_t statusfg     = 0xffffffff; /* clock, battery */
@@ -23,7 +22,7 @@ static const MonitorRule monrules[] = {
 	/* { "eDP-1", 1.75 }, */
 	{ NULL, 0 },
 };
-/* keyboard: NULL fields fall back to XKB_DEFAULT_* environment variables */
+/* keyboard: NULL fields fall back to XKB_DEFAULT_*, the variant only when layout is NULL too */
 static const struct xkb_rule_names xkb_rules = { .layout = "gb", .model = "pc105",
 	.options = "terminate:ctrl_alt_bksp" };
 static const int repeat_rate       = 25;
