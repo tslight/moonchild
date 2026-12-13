@@ -160,6 +160,7 @@ static void killclient(const Arg *arg);
 static void movestep(const Arg *arg);
 static void quit(const Arg *arg);
 static void spawn(const Arg *arg);
+static void launch(const Arg *arg);
 static void tag(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
 static void togglesplit(const Arg *arg);
@@ -222,6 +223,7 @@ static struct wlr_session_lock_v1 *curlock;
 static struct wlr_scene_rect *lockbg;
 static struct wl_listener lock_newsurf, lock_unlock, lock_destroy;
 static int locked;
+static int quitting; /* quit on purpose, unlocked: the only exit that's 0 */
 static Monitor *selmon;
 static int nkeyboards;
 static struct xkb_keymap *keymap; /* shared: the seat resends it whenever the pointer changes */
@@ -1939,7 +1941,7 @@ focusorspawn(const Arg *arg)
 	if (first)
 		focus(next ? next : first);
 	else
-		spawn(&(Arg){ .v = cmd + 1 });
+		launch(&(Arg){ .v = cmd + 1 });
 }
 
 static void
@@ -1969,9 +1971,14 @@ movestep(const Arg *arg)
 	arrange(selmon);
 }
 
+/* never while locked. a quit exits 0, anything else (a signal) 1: a login
+ * shell can then hand itself back only to the user who quit */
 static void
 quit(const Arg *arg)
 {
+	if (locked)
+		return;
+	quitting = 1;
 	wl_display_terminate(dpy);
 }
 
@@ -2000,6 +2007,30 @@ spawn(const Arg *arg)
 		fprintf(stderr, "moonchild: execvp %s failed\n", argv[0]);
 		_exit(127);
 	}
+}
+
+/* an app gets a scope of its own in the user manager's app.slice, as on
+ * other desktops, so systemd-oomd can kill the app eating memory and never
+ * the session. without a user manager it's spawned as is */
+static void
+launch(const Arg *arg)
+{
+	const char *const *cmd = arg->v;
+	const char *argv[64] = { "systemd-run", "--user", "--scope", "--slice=app.slice",
+		"--collect", "--quiet", "--" };
+	const char *dir = getenv("XDG_RUNTIME_DIR");
+	char path[PATH_MAX];
+	size_t n = 7;
+
+	snprintf(path, sizeof(path), "%s/systemd/private", dir ? dir : "");
+	if (!dir || access(path, F_OK)) {
+		spawn(arg);
+		return;
+	}
+	while (*cmd && n < LENGTH(argv) - 1)
+		argv[n++] = *cmd++;
+	argv[n] = NULL;
+	spawn(&(Arg){ .v = argv });
 }
 
 /* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them); the rest quit */
@@ -2825,7 +2856,7 @@ main(int argc, char *argv[])
 		iconfree(ic);
 	}
 	fcft_fini();
-	return 0;
+	return quitting ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:
 	fputs("usage: moonchild [-dv] [-s startup command]\n", stderr);
 	return 1;
