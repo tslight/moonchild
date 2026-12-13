@@ -1,0 +1,72 @@
+# Build the PKGBUILD on every push to main and publish it, signed, as a
+# pacman repo: the assets of the "repo" release.
+#
+#   [moonchild]
+#   SigLevel = Required
+#   Server = https://github.com/tslight/moonchild/releases/download/repo
+#
+# The packages and the database are signed with a key that lives only in
+# the REPO_KEY secret. Without it the job fails rather than publish
+# anything unsigned. To make the key (auryn's README has the same):
+#
+#   export GNUPGHOME=$(mktemp -d)
+#   gpg --batch --passphrase '' --quick-gen-key 'moonchild repo' ed25519 sign never
+#   fpr=$(gpg --with-colons --list-keys | awk -F: '/^fpr/{print $10; exit}')
+#   gpg --armor --export-secret-keys "$fpr" | gh secret set REPO_KEY -R tslight/moonchild
+#   gpg --export "$fpr" > ~/src/auryn/rootfs/usr/share/pacman/keyrings/moonchild.gpg
+#   echo "$fpr:4:" > ~/src/auryn/rootfs/usr/share/pacman/keyrings/moonchild-trusted
+#   rm -rf "$GNUPGHOME"
+
+name: repo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repo
+  cancel-in-progress: true
+
+jobs:
+  repo:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: build
+        run: |
+          pacman -Syu --noconfirm --needed git github-cli
+          useradd -m builder
+          git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY" /home/builder/src
+          chown -R builder: /home/builder/src
+          cd /home/builder/src
+          # shellcheck disable=SC2046 # one word per dependency
+          pacman -S --noconfirm --needed --asdeps $(runuser -u builder -- makepkg --printsrcinfo |
+            awk '/^\t(make|check)?depends = /{print $3}')
+          runuser -u builder -- makepkg --noconfirm
+          mkdir /repo
+          cp ./*.pkg.tar.zst /repo
+      - name: sign
+        env:
+          REPO_KEY: ${{ secrets.REPO_KEY }}
+        shell: bash
+        run: |
+          [[ -n $REPO_KEY ]] || { echo "no REPO_KEY secret: not publishing unsigned"; exit 1; }
+          gpg --batch --import <<< "$REPO_KEY"
+          fpr=$(gpg --with-colons --list-secret-keys | awk -F: '/^fpr/{print $10; exit}')
+          cd /repo
+          for p in ./*.pkg.tar.zst; do gpg --batch --local-user "$fpr" --detach-sign "$p"; done
+          repo-add -q --sign --key "$fpr" moonchild.db.tar.gz ./*.pkg.tar.zst
+          # release assets can't be symlinks
+          find . -type l -exec sh -c 'cp --remove-destination "$(readlink -f "$1")" "$1"' _ {} \;
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete repo --yes --cleanup-tag || true
+          gh release create repo /repo/* --target "$GITHUB_SHA" --latest=false \
+            --title "pacman repo" --notes "Signed. Add to /etc/pacman.conf: [moonchild] / SigLevel = Required / Server = https://github.com/$GITHUB_REPOSITORY/releases/download/repo"

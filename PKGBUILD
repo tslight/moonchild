@@ -19,6 +19,13 @@ options=(!debug)
 source=("git+$url.git")
 sha256sums=(SKIP)
 
+# a version per commit, so pacman -Syu sees each one as an update.
+# 0.1.rN sorts after the old fixed 0.1, so installed copies upgrade too.
+pkgver() {
+	cd "$_pkgname"
+	printf '0.1.r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
 build() {
 	make -C "$_pkgname" PREFIX=/usr
 }
