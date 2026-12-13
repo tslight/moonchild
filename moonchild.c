@@ -85,6 +85,7 @@ typedef struct {
 	void (*func)(const Arg *);
 	const Arg arg;
 } Key;
+#define LOCKED (1u << 31) /* in a Key's mod: also works while locked */
 
 typedef struct {
 	const char *name;
@@ -1877,7 +1878,7 @@ wake(void)
 	return 1;
 }
 
-/* idle timers stop while an inhibitor's window can be seen: not when locked or dark */
+/* idle timers stop with caffeine on, locked or not, or while an inhibitor's window can be seen */
 static void
 checkidle(void)
 {
@@ -2158,7 +2159,7 @@ keypress(struct wl_listener *l, void *data)
 	n = xkb_keymap_key_get_syms_by_level(k->kb->keymap, code,
 		xkb_state_key_get_layout(k->kb->xkb_state, code), 0, &syms);
 
-	/* cycling: only cycle runs, presses are swallowed; locked: only unmodified bindings */
+	/* cycling: only cycle runs, presses are swallowed; locked: only LOCKED bindings */
 	handled = cycling && pressed;
 	for (i = 0; i < n; i++) {
 		if (cycling && (pressed ? syms[i] == XKB_KEY_Escape : (modmask(syms[i]) & cyclemods) != 0)) {
@@ -2166,8 +2167,8 @@ keypress(struct wl_listener *l, void *data)
 			return;
 		}
 		for (j = 0; pressed && j < LENGTH(keys); j++)
-			if (syms[i] == keys[j].keysym && keymods == keys[j].mod
-					&& (cycling ? keys[j].func == cycle : !locked || !keys[j].mod)) {
+			if (syms[i] == keys[j].keysym && keymods == (keys[j].mod & ~LOCKED)
+					&& (cycling ? keys[j].func == cycle : !locked || keys[j].mod & LOCKED)) {
 				keys[j].func(&keys[j].arg);
 				handled = 1;
 			}
@@ -2293,6 +2294,9 @@ motionnotify(uint32_t time)
 	}
 	wlr_scene_node_set_position(&layers[LyrDrag]->node, (int)cursor->x, (int)cursor->y);
 	if (seat->pointer_state.button_count && seat->pointer_state.focused_surface && !seat->drag) {
+		/* over it still, its origin afresh: it may have moved since the press */
+		if (surfaceat(cursor->x, cursor->y, &sx, &sy) == seat->pointer_state.focused_surface)
+			grabx = cursor->x - sx, graby = cursor->y - sy;
 		wlr_seat_pointer_notify_motion(seat, time, cursor->x - grabx, cursor->y - graby);
 		return; /* a press and its release go to the same surface */
 	}
