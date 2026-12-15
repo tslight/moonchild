@@ -1,0 +1,233 @@
+#+TITLE: Benchmarking
+
+How much memory and CPU moonchild uses, and how big it is, compared with other
+Wayland compositors. The big table with everything is at the bottom.
+
+moonchild ships its own bar: workspaces, app icons, clock and battery. None of
+the others were given a bar, so their numbers leave out a cost that moonchild's
+include. sway has swaybar, but it wasn't running.
+
+* Method
+
+All runs were on an Intel i7-4770HQ (4 cores, 8 threads, Iris Pro graphics)
+under Arch Linux, with foot 1.28 as the client. Each compositor was measured on
+its own, with nothing else from the benchmark running.
+
+** Two environments
+
+- *sw*: one headless 1280x720 output, drawn with wlroots' software renderer
+  (pixman). This isolates the compositor's own work. niri and Hyprland can't
+  run headless, so they're missing here.
+- *gpu*: nested, as a window of a small headless host compositor (tinywl
+  patched to offer the protocol versions Hyprland needs). Each compositor drew
+  with the real GPU through Mesa. Every compositor runs here, but the numbers
+  include the cost of nesting and of Mesa's own threads and memory.
+
+** What was measured
+
+- *Startup*: from launch until a Wayland client could connect and complete a
+  round trip. This includes the harness's own polling, a private and cold home
+  folder, and Python overhead, so only compare it between compositors. Run by
+  hand, moonchild starts in about 35 ms.
+- *Idle*: 60 seconds with no clients, after a 10-second settle.
+- *Fullscreen flood*: one fullscreen foot printing nonstop (=yes=) for
+  20 seconds.
+- *Tiled flood*: the same, without fullscreen, so the compositor has to
+  composite it with whatever else is on screen.
+- *4 windows*: memory with four foot windows open.
+
+Notes on the numbers:
+
+- CPU is the share of one core, summed over every thread of the compositor and
+  its child processes.
+- Wakeups are context switches per second, summed the same way.
+- Memory is PSS, which splits shared library pages fairly between the processes
+  using them; RSS is in brackets.
+- Each figure is the median of three measured runs, after one discarded
+  warm-up run.
+
+** Keeping it off the real session
+
+- Xwayland was off for every compositor, and none of them autostarted
+  anything.
+- Otherwise each ran its default config: sway's built-in defaults (no bar),
+  dwl's config.def.h, and the stock configs of mango, niri and Hyprland,
+  animations included. river ran tinyrwm, the small C window manager from its
+  examples.
+- Every run had its own home, config, cache and runtime folders.
+- Seat, logind and D-Bus were pointed at sockets that don't exist, so no
+  compositor could take over the real seat or reach the real session bus.
+- moonchild's autostart (swayidle, wlsunset and so on) was stripped from the
+  build it ran.
+
+** Not in the tables
+
+- velox, hevel, neuwm and wsxwm are built on swc or its fork neuswc, which need
+  the real DRM device. They can't run headless or nested, so they were read
+  rather than run (see the lessons below).
+- wio wasn't measured.
+
+* Size
+
+Lines of code, not counting blanks or comments (tokei). Only the project's own
+code is counted, not the libraries it builds on.
+
+| Project       |   SLOC | What was counted                                                  |
+|---------------+--------+-------------------------------------------------------------------|
+| tinywl        |    699 | wlroots' example compositor                                       |
+| wsxwm         |    859 | on swc                                                            |
+| hevel         |  1,746 | on neuswc                                                         |
+| velox         |  2,318 | on swc, plus a separate status bar client                         |
+| *moonchild*   | *2,965* | moonchild.c and config.h, bar included                           |
+| dwl           |  4,060 | dwl.c, util.c, config                                             |
+| neuwm         |  4,176 | on neuswc, including its Lua                                      |
+| swc           |  9,333 | library                                                           |
+| river         | 11,862 | river/ (Zig); the window manager is a separate program            |
+| neuswc        | 16,373 | library                                                           |
+| sway          | 36,938 | sway/, common/, include/sway; swaybar and swaynag not counted      |
+| mango         | 43,185 | src/                                                              |
+| niri          | 68,903 | src/, niri-config/, niri-ipc/                                     |
+| wlroots       | 74,077 | 0.20.2, which moonchild, dwl, tinywl, sway, mango and river use   |
+| umbriel       | 91,083 | src/ (C++), plus a 20,243-line scenefx fork it bundles            |
+| Hyprland      | 108,423 | src/ (C++); its aquamarine and hyprutils libraries not counted   |
+
+moonchild is about three quarters of dwl's size, bar included. Its stripped
+binary is 89 KB against dwl's 98 KB.
+
+* Results: software rendering (sw)
+
+| Compositor | Startup (ms) | Threads | Idle PSS (RSS), MB | Idle CPU % | Idle wakeups/s | Fullscreen flood CPU % | Wakeups/s | Tiled flood CPU % | Wakeups/s | 4 windows PSS (RSS), MB |
+|-
+| moonchild | 153 | 1 | 10.5 (19.4) | 0.00 | 0.9 | 1.3 | 98.5 | 9.3 | 98.7 | 13.2 (26.8) |
+| dwl | 78 | 1 | 7.2 (13.7) | 0.00 | 0.0 | 1.3 | 96.2 | 9.2 | 99.4 | 9.0 (17.3) |
+| tinywl | 27 | 1 | 6.1 (12.1) | 0.00 | 0.0 | 4.8 | 112.0 | 5.0 | 123.5 | 8.2 (17.2) |
+| river | 40 | 2 | 7.5 (16.5) | 0.00 | 0.0 | 4.5 | 108.0 | 4.8 | 112.2 | 9.3 (20.1) |
+| sway | 47 | 2 | 12.8 (23.2) | 0.00 | 0.0 | 0.6 | 125.0 | 3.5 | 121.7 | 12.3 (27.4) |
+| mango | 128 | 4 | 27.4 (58.2) | 0.00 | 0.0 | 7.8 | 123.8 | 7.5 | 123.5 | 34.0 (68.4) |
+| umbriel | 273 | 7 | 46.9 (81.8) | 0.01 | 10.0 | 9.3 | 134.8 | 5.9 | 137.3 | 51.9 (90.7) |
+
+* Results: real GPU, nested (gpu)
+
+| Compositor | Startup (ms) | Threads | Idle PSS (RSS), MB | Idle CPU % | Idle wakeups/s | Fullscreen flood CPU % | Wakeups/s | Tiled flood CPU % | Wakeups/s | 4 windows PSS (RSS), MB |
+|-
+| moonchild | 142 | 4 | 24.0 (56.5) | 0.00 | 0.9 | 8.8 | 190.1 | 8.6 | 189.3 | 34.5 (74.7) |
+| dwl | 295 | 4 | 22.0 (50.6) | 0.00 | 0.0 | 19.5 | 104.8 | 21.4 | 104.7 | 27.5 (58.3) |
+| tinywl | 265 | 4 | 20.9 (49.1) | 0.00 | 0.0 | 11.5 | 171.6 | 12.8 | 175.1 | 25.1 (56.3) |
+| river | 241 | 5 | 23.2 (53.3) | 0.00 | 0.0 | 11.5 | 177.7 | 13.1 | 173.7 | 27.6 (61.0) |
+| sway | 374 | 5 | 25.2 (59.0) | 0.00 | 0.0 | 19.6 | 104.9 | 20.6 | 106.7 | 30.6 (66.8) |
+| mango | 441 | 4 | 26.5 (58.1) | 0.00 | 0.0 | 18.9 | 104.8 | 20.9 | 113.2 | 37.1 (68.5) |
+| umbriel | 922 | 7 | 52.4 (81.6) | 0.05 | 10.0 | 22.9 | 114.2 | 16.1 | 173.2 | 51.5 (90.6) |
+| niri | 413 | 7 | 47.3 (81.7) | 0.04 | 3.1 | 27.6 | 302.4 | 24.5 | 464.1 | 56.8 (96.1) |
+| hyprland | 1102 | 9 | 111.0 (140.9) | 0.61 | 18.2 | 28.9 | 222.8 | 25.4 | 223.2 | 114.1 (145.9) |
+
+Thread counts here include Mesa's threads: every compositor has at least 4.
+
+* Findings
+
+1. *Idle is idle.* moonchild uses no CPU and wakes up once a minute. Its
+   0.9 wakeups/s are one burst of about 54 on the minute, when the clock
+   ticks. That burst is the kernel asking the laptop's ACPI embedded
+   controller for the battery level: on this machine the first read takes
+   34 ms and causes all 54 context switches. Every bar that shows a battery
+   pays this. Of the others, niri wakes about 3 times a second, umbriel 10 and
+   Hyprland 18, and Hyprland also uses 0.6% CPU doing nothing.
+
+2. *Software rendering: the same cost as dwl.* With one window redrawing
+   nonstop, moonchild and dwl both used 1.3% of a core fullscreen and 9.3%
+   tiled. Fullscreen is cheap because wlroots hands foot's buffer straight to
+   the output, with no compositing (direct scanout). tinywl and river don't
+   make foot fullscreen, so they composite it either way.
+
+3. *sway composites a tiled window at about a third of moonchild's cost* (3.5%
+   against 9.3%), and dwl is no better than moonchild. All three use the same
+   wlroots scene graph, so this is worth investigating (see the suggestions).
+
+4. *GPU, nested: moonchild had the lowest CPU of all*, 8.8% fullscreen and
+   8.6% tiled, against about 11 to 13% for tinywl and river and about 20% for
+   dwl, sway and mango. Don't read too much into this: one of dwl's runs came
+   in at 8.5%, so these nested numbers depend on how frames line up with the
+   host compositor as much as on the compositor itself.
+
+5. *Memory: about 3 MB more than dwl when idle, for the bar.* moonchild idles
+   at 10.5 MB PSS in software, against 7.2 MB for dwl and 6.1 MB for tinywl.
+   The difference is the bar: font rendering (fontconfig, freetype, harfbuzz,
+   fcft and the glyph cache), libpng, and the decoded icons of the pinned apps.
+   A separate bar for dwl would load its own copy of the same libraries.
+
+6. *With 4 windows, moonchild is in sway's class*, 13.2 MB against 12.3 MB.
+   Most of that is window buffers, and moonchild's windows fill the screen
+   while dwl's are tiled smaller.
+
+7. *The big ones are big.* umbriel idles at 47 MB in software. On the GPU,
+   niri idles at 47 MB with 7 threads and Hyprland at 111 MB with 9.
+
+* What the swc family does differently
+
+The swc compositors couldn't be run, so these are lessons from reading their
+source.
+
+- *swc repaints only the damaged region and draws borders as damage-region
+  fills.* wlroots' scene graph already does both, so moonchild gets this for
+  free.
+- *swc uses the hardware cursor plane and puts fullscreen buffers straight on
+  the screen.* wlroots does the same.
+- *velox draws its status bar in a separate client.* That would take the
+  battery read's 34 ms stall out of the compositor, but it costs a process,
+  a second copy of the font stack and a protocol between the two. moonchild's
+  built-in bar is the better trade on small machines.
+- *hevel animates scrolling and zooming with event-loop timers.* Those timers
+  cost wakeups. moonchild has no animations, and its idle numbers show it.
+- *neuwm is configured in Lua.* A runtime interpreter costs memory and
+  startup time. moonchild's compile-time config.h has neither cost.
+- *wsxwm does its job in 859 lines* because swc does the rest. moonchild sits
+  on wlroots for the same reason.
+
+* Suggestions
+
+** Performance
+
+1. *Read the battery less often, or off the main loop.* The once-a-minute
+   battery read stalls moonchild's event loop for about 34 ms, long enough to
+   drop two frames at 60 Hz. The simplest fix is to read it every few minutes
+   instead of every minute. Moving the read into a short-lived child process
+   would remove the stall entirely, at the cost of some code.
+
+2. *Find out why sway's tiled compositing is three times cheaper.* With pixman,
+   sway composited a tiled foot flood for 3.5% of a core against moonchild's
+   9.3%. Things to rule out first are differences in window size (sway's
+   title bar and borders), in damage tracking, and in when frames are sent to
+   clients. If the cause is in how moonchild or dwl drive the scene, fixing it
+   could cut moonchild's software rendering cost by up to two thirds.
+
+** Resources
+
+3. *Look at the bar's memory.* The 3 MB moonchild has over dwl is the bar.
+   Measuring how much of it is decoded icons and how much the glyph cache would
+   show whether caching fewer icons is worth it.
+
+** Size
+
+4. *Keep the bar inside moonchild.* Moving it into a separate client as velox
+   does would shrink moonchild.c, but it would add more code and memory
+   overall.
+
+5. *Keep features in external tools where they already exist.* The power menu,
+   launcher and clipboard menu run fuzzel rather than code in moonchild, which
+   kept the menus to a few dozen lines, mostly in config.h.
+
+* Everything
+
+sw is software rendering; gpu is nested on the real GPU. A dash means not
+measured: niri and Hyprland can't run headless. Memory is in MB.
+
+| Compositor | Lang | Version | SLOC | Binary | Built-in bar | Threads sw/gpu | Startup ms sw/gpu | Idle PSS MB sw/gpu | Idle RSS MB sw/gpu | Idle CPU % gpu | Idle wakeups/s sw/gpu | Fullscreen CPU % sw/gpu | Tiled CPU % sw/gpu | Flood wakeups/s sw/gpu | 4 win PSS MB sw/gpu | 4 win RSS MB sw/gpu |
+|-
+| moonchild | C | this tree | 2,965 | 89 KB | yes | 1 / 4 | 153 / 142 | 10.5 / 24.0 | 19.4 / 56.5 | 0.00 | 0.9 / 0.9 | 1.3 / 8.8 | 9.3 / 8.6 | 98.5 / 190.1 | 13.2 / 34.5 | 26.8 / 74.7 |
+| dwl | C | main ab96b8f | 4,060 | 98 KB | no | 1 / 4 | 78 / 295 | 7.2 / 22.0 | 13.7 / 50.6 | 0.00 | 0.0 / 0.0 | 1.3 / 19.5 | 9.2 / 21.4 | 96.2 / 104.8 | 9.0 / 27.5 | 17.3 / 58.3 |
+| tinywl | C | wlroots 0.20.2 | 699 | 27 KB | no | 1 / 4 | 27 / 265 | 6.1 / 20.9 | 12.1 / 49.1 | 0.00 | 0.0 / 0.0 | 4.8 / 11.5 | 5.0 / 12.8 | 112.0 / 171.6 | 8.2 / 25.1 | 17.2 / 56.3 |
+| river | Zig | 0.5.2 + tinyrwm | 11,862 | 983 KB | no | 2 / 5 | 40 / 241 | 7.5 / 23.2 | 16.5 / 53.3 | 0.00 | 0.0 / 0.0 | 4.5 / 11.5 | 4.8 / 13.1 | 108.0 / 177.7 | 9.3 / 27.6 | 20.1 / 61.0 |
+| sway | C | 1.12 | 36,938 | 602 KB | no (swaybar) | 2 / 5 | 47 / 374 | 12.8 / 25.2 | 23.2 / 59.0 | 0.00 | 0.0 / 0.0 | 0.6 / 19.6 | 3.5 / 20.6 | 125.0 / 104.9 | 12.3 / 30.6 | 27.4 / 66.8 |
+| mango | C | 0.19.12 | 43,185 | 722 KB | no | 4 / 4 | 128 / 441 | 27.4 / 26.5 | 58.2 / 58.1 | 0.00 | 0.0 / 0.0 | 7.8 / 18.9 | 7.5 / 20.9 | 123.8 / 104.8 | 34.0 / 37.1 | 68.4 / 68.5 |
+| umbriel | C++ | 1.0.0 | 91,083 | 6.0 MB | no | 7 / 7 | 273 / 922 | 46.9 / 52.4 | 81.8 / 81.6 | 0.05 | 10.0 / 10.0 | 9.3 / 22.9 | 5.9 / 16.1 | 134.8 / 114.2 | 51.9 / 51.5 | 90.7 / 90.6 |
+| niri | Rust | 26.04 | 68,903 | 24 MB | no | - / 7 | - / 413 | - / 47.3 | - / 81.7 | 0.04 | - / 3.1 | - / 27.6 | - / 24.5 | - / 302.4 | - / 56.8 | - / 96.1 |
+| hyprland | C++ | 0.57.2 | 108,423 | 16 MB | no | - / 9 | - / 1102 | - / 111.0 | - / 140.9 | 0.61 | - / 18.2 | - / 28.9 | - / 25.4 | - / 222.8 | - / 114.1 | - / 145.9 |

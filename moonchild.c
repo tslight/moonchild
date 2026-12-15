@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <libinput.h>
+#include <linux/input-event-codes.h>
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
@@ -106,9 +107,10 @@ struct Client {
 	struct wlr_xdg_toplevel *xdg;
 	struct wlr_xdg_toplevel_decoration_v1 *deco;
 	struct wlr_scene_tree *scene;
-	Monitor *mon;   /* NULL while unmapped or with no outputs */
+	Monitor *mon;   /* NULL while unmapped or with no outputs; a dialog's is root(c)->mon */
 	Client *parent; /* set for a dialog: floats over its parent */
-	int ws, fullscreen;
+	int ws;         /* likewise */
+	unsigned long seq; /* creation order */
 	struct wl_listener map, unmap, commit, destroy, fullscreen_req,
 		maximize_req, appid, title, deco_mode, deco_destroy;
 };
@@ -135,12 +137,12 @@ typedef struct {
 
 typedef struct {
 	int y0, y1, ws;
-	Client *c; /* NULL for a workspace, or the clock if ws < 0 */
+	Client *c; /* NULL for a workspace, the clock (ws -1), the battery (-2) or a pinned app */
+	const char *const *pin; /* a pinned app that is not open here */
 } Hit;
 
-typedef struct Icon {
-	struct Icon *next;
-	char *id;
+typedef struct {
+	char *id; /* NULL: a free slot */
 	int size;
 	pixman_image_t *img; /* NULL: no icon found */
 } Icon;
@@ -158,12 +160,15 @@ static void caffeinate(const Arg *arg);
 static void focusorspawn(const Arg *arg);
 static void focusstep(const Arg *arg);
 static void killclient(const Arg *arg);
+static void menu(const Arg *arg);
 static void movestep(const Arg *arg);
 static void quit(const Arg *arg);
 static void spawn(const Arg *arg);
 static void launch(const Arg *arg);
 static void tag(const Arg *arg);
+static void tagstep(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
+static void resizesplit(const Arg *arg);
 static void togglesplit(const Arg *arg);
 static void view(const Arg *arg);
 static void wsstep(const Arg *arg);
@@ -182,7 +187,8 @@ struct Monitor {
 	struct wlr_box m, w; /* whole monitor, window area (logical) */
 	int ws, prevws;
 	Client *cur[NWS]; /* visible client per workspace */
-	int split[NWS];   /* also show the previously focused one */
+	int split[NWS];   /* also show the previously focused one: 1 beside, 2 below */
+	int ratio[NWS];   /* the first half's share, in per mille off 500 */
 	Hit hits[NWS + 64];
 	int nhits;
 	struct wlr_session_lock_surface_v1 *locksurf;
@@ -195,8 +201,17 @@ struct Monitor {
 static struct wl_display *dpy;
 static struct wl_event_loop *loop;
 static struct wl_event_source *drawsrc;
-static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1 };
-static struct wl_event_source *srcs[LENGTH(sigs) + 1]; /* signals, clock: removed at exit */
+static struct wl_event_source *hovertimer; /* focus a bar icon the pointer rests on */
+static const void *hovered; /* the bar icon last acted on, until the pointer leaves it */
+static int menuwarp;        /* a click opened a menu: put the pointer on its first item */
+static struct wlr_scene_rect *border; /* around the focused half of a split */
+static Monitor *resizing;   /* whose split divider is being dragged */
+static Client *dragging;    /* a bar icon being moved along the strip */
+static Client *warped;      /* focused when the pointer was last brought along */
+static double edgex, edgey; /* pointer pushed past the layout's edges */
+static uint32_t edgetime;   /* when it last moved */
+static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
+static struct wl_event_source *srcs[LENGTH(sigs) + 2]; /* signals, SIGRTMIN, clock: removed at exit */
 static int tickfd;
 static struct wlr_backend *backend;
 static struct wlr_session *session;
@@ -228,10 +243,11 @@ static int quitting; /* quit on purpose, unlocked: the only exit that's 0 */
 static Monitor *selmon;
 static int nkeyboards;
 static struct xkb_keymap *keymap; /* shared: the seat resends it whenever the pointer changes */
-static int swiping;             /* 0 not ours, 1 ours, 2 ours and done */
-static int gesturedrop;         /* this pinch or hold woke the displays */
+static int swiping;             /* 0 not ours, 1 ours, 2 ours but it woke the displays */
 static uint32_t swallowed;      /* buttons whose release is dropped, by code & 31 */
-static int cycling, cycleidx; /* alt-tab switcher */
+static int cycling, cycleidx; /* window switcher */
+static int cyclemode;         /* 1 this workspace, 2 cycleid's windows, 3 all */
+static char cycleid[128];
 static int asleep;              /* displays off */
 static int caffeine;            /* inhibit idle */
 static int lockpending;         /* locked not yet sent */
@@ -243,9 +259,14 @@ static int nstatics;
 static uint32_t cyclemods, keymods;
 static double swipedx, swipedy;
 static double grabx, graby; /* layout origin of the pointer focus */
+static double barscroll;     /* vertical scroll on the bar since the last step */
+static int scrollpicked;     /* bar scroll target chosen since the pointer last moved */
+static int scrollwhat;       /* it steps 0 apps, 1 workspaces, 2 brightness (battery), 3 volume (clock) */
+static char scrollid[128];   /* stepping apps: the one whose instances it steps through, or empty */
 static char bat[16]; /* battery, read once a minute */
 static const BatColor *batcol; /* NULL: statusfg on barbg */
-static Icon *icons;        /* cache, by app_id and pixel size */
+static Icon icons[ICONCACHE]; /* by app_id and pixel size, the oldest replaced */
+static int iconnext;
 static char *datadirs[16]; /* XDG_DATA_HOME, then XDG_DATA_DIRS */
 
 static void
@@ -355,16 +376,6 @@ top(Client *c)
 	return c;
 }
 
-static Client *
-firstonws(Monitor *m, int ws)
-{
-	Client *c;
-	wl_list_for_each(c, &clients, link)
-		if (c->mon == m && c->ws == ws)
-			return c;
-	return NULL;
-}
-
 /* a split workspace shows cur and the last focused before it, in strip order:
  * 1 for the left one, 2 for the right, else 0 */
 static int
@@ -373,12 +384,12 @@ half(Client *c)
 	Monitor *m = c->mon;
 	Client *cur = m->cur[c->ws], *o, *f;
 
-	if (!m->split[c->ws] || !cur || cur->fullscreen)
+	if (!m->split[c->ws] || !cur || cur->xdg->scheduled.fullscreen)
 		return 0;
 	wl_list_for_each(o, &fstack, flink)
 		if (o != cur && o->mon == m && o->ws == c->ws)
 			break;
-	if (&o->flink == &fstack || o->fullscreen || (c != cur && c != o))
+	if (&o->flink == &fstack || o->xdg->scheduled.fullscreen || (c != cur && c != o))
 		return 0;
 	wl_list_for_each(f, &clients, link)
 		if (f == cur || f == o)
@@ -397,18 +408,22 @@ static struct wlr_box
 clientbox(Client *c)
 {
 	Client *r = root(c);
-	struct wlr_box b = c->mon->w;
-	int h;
+	Monitor *m = r->mon;
+	struct wlr_box b = m->w;
+	int h, below, *pos, *len, first;
 
-	if (r->fullscreen)
-		return c->mon->m;
-	if ((h = half(r)) == 1) {
-		b.width /= 2;
-	} else if (h == 2) {
-		b.x += b.width / 2;
-		b.width -= b.width / 2;
-	}
-	return b;
+	if (r->xdg->scheduled.fullscreen)
+		return m->m;
+	if (!(h = half(r)))
+		return b;
+	below = m->split[r->ws] == 2;
+	pos = below ? &b.y : &b.x;
+	len = below ? &b.height : &b.width;
+	first = *len * (500 + m->ratio[r->ws]) / 1000;
+	*pos += h == 1 ? 0 : first;
+	*len = h == 1 ? first : *len - first;
+	return (struct wlr_box){ b.x + borderpx, b.y + borderpx,
+		b.width - 2 * borderpx, b.height - 2 * borderpx };
 }
 
 static void
@@ -429,7 +444,6 @@ floating(Client *c)
 	wlr_xdg_toplevel_set_maximized(c->xdg, false);
 	wlr_xdg_toplevel_set_fullscreen(c->xdg, false);
 	wlr_xdg_toplevel_set_size(c->xdg, 0, 0);
-	c->fullscreen = 0;
 }
 
 /* each of these sends a configure, so only call them on a change */
@@ -448,9 +462,8 @@ fit(int want, int sched, int max)
 }
 
 static void
-place(Client *c)
+place(Client *c, struct wlr_box b)
 {
-	struct wlr_box b = clientbox(c);
 	struct wlr_box *g = &c->xdg->base->geometry;
 	int x = b.x, y = b.y;
 
@@ -471,7 +484,7 @@ setactive(Client *c, int on)
 		wlr_xdg_toplevel_set_activated(c->xdg, on);
 }
 
-static void drawbars(void);
+static void drawbar(Monitor *m);
 static void drawswitcher(void);
 static void checkidle(void);
 static void motionnotify(uint32_t time);
@@ -479,8 +492,11 @@ static void motionnotify(uint32_t time);
 static void
 drawnow(void *data)
 {
+	Monitor *m;
+
 	drawsrc = NULL;
-	drawbars();
+	wl_list_for_each(m, &mons, link)
+		drawbar(m);
 	drawswitcher();
 	checkidle();
 }
@@ -506,22 +522,36 @@ arrange(Monitor *m)
 			continue;
 		wlr_scene_node_set_enabled(&c->scene->node, (v = visible(c)));
 		wlr_scene_node_reparent(&c->scene->node,
-			layers[c->fullscreen ? LyrFS : LyrTile]);
+			layers[c->xdg->scheduled.fullscreen ? LyrFS : LyrTile]);
 		b = clientbox(c);
 		g = &c->xdg->base->geometry;
 		if (v || !m->split[c->ws]) /* hidden halves wait until shown */
 			setsize(c, &b);
 		wlr_scene_subsurface_tree_set_clip(&c->scene->node, m->split[c->ws]
 			? &(struct wlr_box){ g->x, g->y, b.width, b.height } : NULL);
-		place(c);
+		place(c, b);
 	}
 	wl_list_for_each(c, &dialogs, link) {
 		if (root(c)->mon != m)
 			continue;
-		c->mon = m;
-		c->ws = root(c)->ws;
 		wlr_scene_node_set_enabled(&c->scene->node, visible(c));
-		place(c);
+		place(c, clientbox(c));
+	}
+	if (m == selmon) {
+		if ((v = (c = selclient()) && half(c))) {
+			b = clientbox(c);
+			wlr_scene_node_set_position(&border->node, b.x - borderpx, b.y - borderpx);
+			wlr_scene_rect_set_size(border, b.width + 2 * borderpx, b.height + 2 * borderpx);
+			/* focus moved by keyboard or swipe: bring the pointer along, off the other half */
+			if (c != warped && !locked && !resizing
+					&& wlr_box_contains_point(&m->w, cursor->x, cursor->y)
+					&& !wlr_box_contains_point(&(struct wlr_box){ b.x - 2 * borderpx,
+					b.y - 2 * borderpx, b.width + 4 * borderpx, b.height + 4 * borderpx },
+					cursor->x, cursor->y))
+				wlr_cursor_warp_closest(cursor, NULL, b.x + b.width / 2, b.y + b.height / 2);
+		}
+		wlr_scene_node_set_enabled(&border->node, v);
+		warped = c;
 	}
 	motionnotify(0);
 	redraw();
@@ -601,7 +631,6 @@ focus(Client *c)
 static void
 setfullscreen(Client *c, int on)
 {
-	c->fullscreen = on;
 	wlr_xdg_toplevel_set_fullscreen(c->xdg, on);
 	if (c->mon)
 		arrange(c->mon);
@@ -622,6 +651,8 @@ orphan(Client *c, Client *np)
 		wl_list_remove(&d->link);
 		wl_list_insert(&c->link, &d->link);
 		wl_list_insert(fstack.prev, &d->flink);
+		d->mon = c->mon;
+		d->ws = c->ws;
 		tile(d);
 	}
 }
@@ -632,10 +663,8 @@ mapnotify(struct wl_listener *l, void *data)
 	Client *c = wl_container_of(l, c, map);
 	Client *p = clientfromtoplevel(c->xdg->parent), *s = selclient();
 
-	if (p && p->mon) {
+	if (p && root(p)->mon) {
 		c->parent = p;
-		c->mon = p->mon;
-		c->ws = root(p)->ws;
 		if (c->xdg->scheduled.maximized) /* parent set after the first commit */
 			floating(c);
 		wl_list_insert(&dialogs, &c->link);
@@ -643,7 +672,7 @@ mapnotify(struct wl_listener *l, void *data)
 		if (root(p) == s)
 			focus(p);
 		else
-			arrange(c->mon);
+			arrange(root(p)->mon);
 		return;
 	}
 	if (c->xdg->parent)
@@ -664,8 +693,10 @@ unmapnotify(struct wl_listener *l, void *data)
 {
 	Client *c = wl_container_of(l, c, unmap);
 	Client *p = c->parent, *n;
-	Monitor *m = c->mon;
+	Monitor *m = root(c)->mon;
 
+	if (dragging == c)
+		dragging = NULL;
 	orphan(c, p);
 	n = p ? NULL : neighbour(c);
 	wl_list_remove(&c->link);
@@ -720,8 +751,8 @@ commitnotify(struct wl_listener *l, void *data)
 			decomode(&c->deco_mode, NULL);
 		return;
 	}
-	if (c->mon)
-		place(c);
+	if (c->parent && root(c)->mon) /* a tiled window's place does not follow its commits */
+		place(c, clientbox(c));
 }
 
 static void
@@ -748,13 +779,6 @@ static void
 appidnotify(struct wl_listener *l, void *data)
 {
 	redraw();
-}
-
-static void
-titlenotify(struct wl_listener *l, void *data)
-{
-	if (cycling)
-		redraw();
 }
 
 static void
@@ -792,8 +816,10 @@ createtoplevel(struct wl_listener *l, void *data)
 {
 	struct wlr_xdg_toplevel *t = data;
 	Client *c = ecalloc(1, sizeof(*c));
+	static unsigned long seq;
 
 	c->xdg = t;
+	c->seq = ++seq;
 	c->scene = wlr_scene_xdg_surface_create(layers[LyrTile], t->base);
 	c->scene->node.data = c;
 	wlr_scene_node_set_enabled(&c->scene->node, false);
@@ -807,32 +833,38 @@ createtoplevel(struct wl_listener *l, void *data)
 	LISTEN(&t->events.request_fullscreen, &c->fullscreen_req, fullscreennotify);
 	LISTEN(&t->events.request_maximize, &c->maximize_req, maximizenotify);
 	LISTEN(&t->events.set_app_id, &c->appid, appidnotify);
-	LISTEN(&t->events.set_title, &c->title, titlenotify);
+	LISTEN(&t->events.set_title, &c->title, appidnotify);
+}
+
+static Monitor *
+monat(double x, double y)
+{
+	struct wlr_output *o = wlr_output_layout_output_at(output_layout, x, y);
+	return o ? o->data : NULL;
 }
 
 /* the box is in the coordinates of the popup's root: a client or a layer's popups */
 static void
 unconstrain(Popup *pp)
 {
-	struct wlr_scene_tree *root = pp->parent;
-	struct wlr_output *o;
-	struct wlr_box box;
+	struct wlr_scene_tree *t = pp->parent;
+	struct wlr_box box = { 0 };
+	Monitor *m;
 	Client *c;
 	int lx, ly;
 
-	while (root->node.parent->node.parent != &scene->tree)
-		root = root->node.parent;
-	wlr_scene_node_coords(&root->node, &lx, &ly);
-	if ((c = root->node.data)) {
-		box = c->mon ? clientbox(c) : (struct wlr_box){ 0 };
+	while (t->node.parent->node.parent != &scene->tree)
+		t = t->node.parent;
+	wlr_scene_node_coords(&t->node, &lx, &ly);
+	if ((c = t->node.data)) {
+		if (root(c)->mon)
+			box = clientbox(c);
 		lx -= c->xdg->base->geometry.x;
 		ly -= c->xdg->base->geometry.y;
+	} else if ((m = monat(lx, ly))) {
+		box = m->m;
 	}
-	else if ((o = wlr_output_layout_output_at(output_layout, lx, ly)) && o->data)
-		box = ((Monitor *)o->data)->m;
-	else
-		box = (struct wlr_box){ 0 };
-	if (box.width > 0 && box.height > 0) {
+	if (!wlr_box_empty(&box)) {
 		box.x -= lx;
 		box.y -= ly;
 		wlr_xdg_popup_unconstrain_from_box(pp->p, &box);
@@ -908,7 +940,7 @@ activate(struct wl_listener *l, void *data)
 {
 	struct wlr_xdg_activation_v1_request_activate_event *ev = data;
 	Client *c = clientfromsurface(ev->surface);
-	if (c && c->mon && ev->token->seat) /* no focus stealing */
+	if (c && root(c)->mon && ev->token->seat) /* no focus stealing */
 		focus(c);
 }
 
@@ -953,16 +985,22 @@ static void
 layermapnotify(struct wl_listener *lst, void *data)
 {
 	LayerSurface *l = wl_container_of(lst, l, map);
+	int x, y;
+
 	arrangelayers(l->mon);
+	if (menuwarp && l->ls->current.keyboard_interactive) {
+		menuwarp = 0;
+		wlr_scene_node_coords(&l->scene->tree->node, &x, &y);
+		wlr_cursor_warp_closest(cursor, NULL, x + l->ls->surface->current.width / 2, y + menuwarpy);
+		motionnotify(0);
+	}
 }
 
 static void
 layerunmapnotify(struct wl_listener *lst, void *data)
 {
 	LayerSurface *l = wl_container_of(lst, l, unmap);
-	if (focuslayer == l)
-		focuslayer = NULL;
-	arrangelayers(l->mon);
+	arrangelayers(l->mon); /* it clears focuslayer: the surface is already unmapped */
 }
 
 static void
@@ -1033,7 +1071,7 @@ checklocked(void)
 {
 	Monitor *m;
 
-	if (!curlock || !lockpending)
+	if (!lockpending)
 		return;
 	if (!session || session->active)
 		wl_list_for_each(m, &mons, link)
@@ -1075,7 +1113,6 @@ locksurfdestroy(struct wl_listener *l, void *data)
 	Monitor *m = wl_container_of(l, m, locksurf_destroy);
 	wl_list_remove(&m->locksurf_destroy.link);
 	m->locksurf = NULL;
-	m->locktree = NULL;
 	refocus();
 }
 
@@ -1084,17 +1121,11 @@ newlocksurface(struct wl_listener *l, void *data)
 {
 	struct wlr_session_lock_surface_v1 *ls = data;
 	Monitor *m = ls->output->data;
-	struct wlr_scene_tree *t;
 
 	if (!m)
 		return;
-	t = wlr_scene_subsurface_tree_create(layers[LyrLock], ls->surface);
-	if (m->locksurf) {
-		wl_list_remove(&m->locksurf_destroy.link);
-		wlr_scene_node_destroy(&m->locktree->node);
-	}
 	m->locksurf = ls;
-	m->locktree = t;
+	m->locktree = wlr_scene_subsurface_tree_create(layers[LyrLock], ls->surface);
 	placelock(m);
 	LISTEN(&ls->events.destroy, &m->locksurf_destroy, locksurfdestroy);
 	refocus();
@@ -1121,6 +1152,8 @@ newlock(struct wl_listener *l, void *data)
 			wlr_output_schedule_frame(m->output);
 	}
 	redraw();
+	resizing = NULL; /* no drag carries on unseen */
+	dragging = NULL;
 	if (cycling)
 		cycleend(0);
 	wlr_scene_node_set_enabled(&lockbg->node, true);
@@ -1251,10 +1284,10 @@ monfont(Monitor *m)
 
 /* org.qbittorrent.qBittorrent -> "qBi" */
 static const char *
-label(Client *c, char *buf)
+label(const char *id, char *buf)
 {
-	const char *id = c->xdg->app_id ? c->xdg->app_id : "?", *dot = strrchr(id, '.');
-	const char *s = dot && dot[1] ? dot + 1 : id, *e = s;
+	const char *dot = id ? strrchr(id, '.') : NULL;
+	const char *s = dot && dot[1] ? dot + 1 : id ? id : "?", *e = s;
 	int i;
 
 	for (i = 0; i < 3 && *e; i++)
@@ -1303,7 +1336,7 @@ desktopicon(const char *path, const char *wmclass, char *icon, size_t n)
 	if (!f)
 		return 0;
 	*icon = '\0';
-	while (getline(&line, &cap, f) > 0) {
+	while (getline(&line, &cap, f) > 0 && !(inentry && line[0] == '[')) {
 		line[strcspn(line, "\r\n")] = '\0';
 		if (line[0] == '[')
 			inentry = !strcmp(line, "[Desktop Entry]");
@@ -1388,7 +1421,7 @@ loadpng(const char *path, int size)
 	pixman_image_t *src, *dst;
 	pixman_transform_t t;
 	pixman_fixed_t *params;
-	uint32_t *px, a;
+	uint32_t *px = NULL, a;
 	double scale;
 	int nparams, w, h;
 	size_t i;
@@ -1402,7 +1435,6 @@ loadpng(const char *path, int size)
 	pi.format = PNG_FORMAT_BGRA;
 #endif
 	w = pi.width, h = pi.height;
-	px = NULL;
 	if (w > 1024 || h > 1024 || !(px = malloc(PNG_IMAGE_SIZE(pi)))
 			|| !png_image_finish_read(&pi, NULL, px, 0, NULL)) {
 		png_image_free(&pi);
@@ -1438,38 +1470,26 @@ iconfree(Icon *ic)
 	if (ic->img)
 		pixman_image_unref(ic->img);
 	free(ic->id);
-	free(ic);
+	*ic = (Icon){ 0 };
 }
 
 static pixman_image_t *
-icon(Client *c, int size)
+icon(const char *id, int size)
 {
-	const char *id = c->xdg->app_id;
 	char name[256], path[768], *p;
-	Icon **pp, *ic;
-	int n = 0;
+	Icon *ic;
+	int i;
 
 	if (!id || !*id || strchr(id, '/') || size <= 0)
 		return NULL;
-	for (pp = &icons; (ic = *pp); pp = &ic->next, n++)
-		if (ic->size == size && !strcmp(ic->id, id)) {
-			*pp = ic->next;
-			ic->next = icons;
-			icons = ic;
-			return ic->img;
-		}
-	if (n >= ICONCACHE) {
-		for (pp = &icons; (*pp)->next; pp = &(*pp)->next)
-			;
-		iconfree(*pp);
-		*pp = NULL;
-	}
-	ic = ecalloc(1, sizeof(*ic));
+	for (i = 0; i < ICONCACHE; i++)
+		if (icons[i].id && icons[i].size == size && !strcmp(icons[i].id, id))
+			return icons[i].img;
+	iconfree(ic = &icons[iconnext]);
+	iconnext = (iconnext + 1) % ICONCACHE;
 	if (!(ic->id = strdup(id)))
 		die("out of memory");
 	ic->size = size;
-	ic->next = icons;
-	icons = ic;
 	if (iconname(id, name, sizeof(name)) && iconfile(name, size, path, sizeof(path)))
 		return ic->img = loadpng(path, size);
 	snprintf(name, sizeof(name), "%s", (p = strrchr(id, '.')) && p[1] ? p + 1 : id);
@@ -1479,12 +1499,6 @@ icon(Client *c, int size)
 			|| (strcmp(name, id) && iconfile(name, size, path, sizeof(path))))
 		ic->img = loadpng(path, size);
 	return ic->img;
-}
-
-static void
-drawicon(pixman_image_t *dst, pixman_image_t *ic, int x, int y, int size)
-{
-	pixman_image_composite32(PIXMAN_OP_OVER, ic, NULL, dst, 0, 0, 0, 0, x, y, size, size);
 }
 
 static FILE *
@@ -1536,13 +1550,16 @@ drawbar(Monitor *m)
 {
 	float s = m->output->scale;
 	int bw = (int)ceilf(barwidth * s), bh = (int)ceilf(m->m.height * s);
-	int pad = (int)(barpad * s), y, bottom, i, occupied[NWS] = { 0 };
+	int pad = (int)(barpad * s), y, bottom, i, sel, open[LENGTH(pinned)] = { 0 }, nwin[NWS] = { 0 };
 	int isz = bw - 2 * pad, th = isz + pad / 2, gap = pad / 2, ntasks = 0, span;
 	char clk[LENGTH(clockfmt)][32] = { { 0 } }, lb[LABELSZ];
 	uint64_t hash = 0xcbf29ce484222325ULL;
 	struct timespec now;
+	struct tm *tm;
 	struct fcft_font *f;
-	pixman_image_t *img;
+	pixman_image_t *img, *dim, *ic;
+	Hit tasks[LENGTH(m->hits)], *h;
+	const char *id;
 	Client *c;
 	Buf *b;
 
@@ -1552,22 +1569,28 @@ drawbar(Monitor *m)
 		return;
 	}
 	clock_gettime(CLOCK_REALTIME, &now); /* time() can lag the timerfd */
+	tm = localtime(&now.tv_sec);
 	for (i = 0; i < (int)LENGTH(clockfmt); i++)
-		strftime(clk[i], sizeof(clk[i]), clockfmt[i], localtime(&now.tv_sec));
+		strftime(clk[i], sizeof(clk[i]), clockfmt[i], tm);
 	wl_list_for_each(c, &clients, link) {
-		if (c->mon != m)
-			continue;
-		occupied[c->ws] = 1;
-		if (c->ws != m->ws)
+		if (c->mon == m)
+			nwin[c->ws]++;
+		if (c->mon != m || c->ws != m->ws)
 			continue;
 		if (c->xdg->app_id)
 			hash = fnv(hash, c->xdg->app_id, strlen(c->xdg->app_id) + 1);
 		hash = fnv(hash, &c, sizeof(c));
-		ntasks++;
+		if (ntasks < (int)LENGTH(tasks))
+			tasks[ntasks++] = (Hit){ .c = c };
+		for (i = 0; i < (int)LENGTH(pinned); i++)
+			open[i] |= c->xdg->app_id && !strcmp(c->xdg->app_id, pinned[i][0]);
 	}
-	hash = fnv(hash, occupied, sizeof(occupied));
+	for (i = 0; i < (int)LENGTH(pinned); i++) /* then pinned apps not open here, dulled */
+		if (!open[i] && ntasks < (int)LENGTH(tasks))
+			tasks[ntasks++] = (Hit){ .pin = pinned[i] };
 	hash = fnv(hash, &m->cur[m->ws], sizeof(m->cur[m->ws]));
 	hash = fnv(hash, &m->ws, sizeof(m->ws));
+	hash = fnv(hash, nwin, sizeof(nwin));
 	hash = fnv(hash, &s, sizeof(s));
 	hash = fnv(hash, &m->m, sizeof(m->m));
 	hash = fnv(hash, bat, sizeof(bat));
@@ -1588,62 +1611,57 @@ drawbar(Monitor *m)
 		if (batcol)
 			fillrect(img, batcol->bg, pad / 2, y - pad / 4, bw - pad, f->height + pad / 2);
 		y += pad / 2 + drawline(img, f, bw, y, bat, batcol ? batcol->fg : statusfg);
+		m->hits[m->nhits++] = (Hit){ bottom, y, -2, NULL, NULL };
 	}
 	if (caffeine)
 		fillrect(img, selbg, pad / 2, y - pad / 4, bw - pad, (int)LENGTH(clockfmt) * f->height + pad / 2);
-	m->hits[m->nhits++] = (Hit){ y, bh, -1, NULL };
+	m->hits[m->nhits++] = (Hit){ y, bh, -1, NULL, NULL };
 	for (i = 0; i < (int)LENGTH(clockfmt); i++)
 		y += drawline(img, f, bw, y, clk[i], caffeine ? selfg : statusfg);
 
-	/* top: the current workspace and any with windows */
+	/* top: every workspace, the current one highlighted, the others shaded by their windows */
 	y = 0;
 	for (i = 0; i < NWS; i++) {
-		int h = f->height + pad / 2;
-		if (i != m->ws && !occupied[i])
-			continue;
-		if (i == m->ws)
-			fillrect(img, selbg, pad / 2, y, bw - pad, h);
-		drawline(img, f, bw, y + pad / 4, wsnames[i], i == m->ws ? selfg : barfg);
-		m->hits[m->nhits++] = (Hit){ y, y + h, i, NULL };
-		y += h + pad / 4;
+		int rh = f->height + pad / 2;
+		if (i == m->ws || nwin[i])
+			fillrect(img, i == m->ws ? selbg : wsshade[MIN(nwin[i], (int)LENGTH(wsshade)) - 1],
+				pad / 2, y, bw - pad, rh);
+		drawline(img, f, bw, y + pad / 4, wsnames[i], i == m->ws ? selfg : statusfg);
+		m->hits[m->nhits++] = (Hit){ y, y + rh, i, NULL, NULL };
+		y += rh + pad / 4;
 	}
 
 	/* tasks on the current workspace, in strip order, centred on the bar */
 	span = ntasks * (th + gap) - gap;
 	y = MAX(y + 2 * pad, MIN((bh - span) / 2, bottom - pad - span));
-	wl_list_for_each(c, &clients, link) {
-		pixman_image_t *ic;
-		if (c->mon != m || c->ws != m->ws)
-			continue;
-		if (y + th > bottom - pad || m->nhits >= (int)LENGTH(m->hits))
-			break;
-		if (c == m->cur[m->ws])
+	dim = pixman_image_create_solid_fill(&(pixman_color_t){ .alpha = pinalpha * 0x101 });
+	for (i = 0; i < ntasks && y + th <= bottom - pad && m->nhits < (int)LENGTH(m->hits); i++) {
+		*(h = &m->hits[m->nhits++]) = tasks[i];
+		h->y0 = y;
+		h->y1 = y + th;
+		id = h->c ? h->c->xdg->app_id : h->pin[0];
+		if ((sel = h->c && h->c == m->cur[m->ws]))
 			fillrect(img, selbg, pad / 4, y, bw - pad / 2, th);
-		if ((ic = icon(c, isz)))
-			drawicon(img, ic, (bw - isz) / 2, y + pad / 4, isz);
+		if ((ic = icon(id, isz)))
+			pixman_image_composite32(PIXMAN_OP_OVER, ic, h->c ? NULL : dim, img, 0, 0, 0, 0,
+				pad, y + pad / 4, isz, isz);
 		else
-			drawline(img, f, bw, y + (th - f->height) / 2, label(c, lb),
-				c == m->cur[m->ws] ? selfg : barfg);
-		m->hits[m->nhits++] = (Hit){ y, y + th, 0, c };
+			drawline(img, f, bw, y + (th - f->height) / 2, label(id, lb),
+				sel ? selfg : h->c ? barfg : (barfg & ~0xffu) | pinalpha);
 		y += th + gap;
 	}
+	pixman_image_unref(dim);
 
 	showbuf(m->bar, b, img, m->m.x, m->m.y, barwidth, m->m.height);
 }
 
-static void
-drawbars(void)
-{
-	Monitor *m;
-	wl_list_for_each(m, &mons, link)
-		drawbar(m);
-}
-
-/* alt-tab switcher: the current workspace's windows, most recent first */
+/* window switcher: the windows cyclemode picks, most recent first */
 static int
-oncurws(Client *c)
+cyclable(Client *c)
 {
-	return selmon && c->mon == selmon && c->ws == selmon->ws;
+	return c->mon && (cyclemode == 3 || (cyclemode == 2
+		? c->xdg->app_id && !strcmp(c->xdg->app_id, cycleid)
+		: c->mon == selmon && c->ws == selmon->ws));
 }
 
 static Client *
@@ -1651,7 +1669,7 @@ candidate(int i)
 {
 	Client *c;
 	wl_list_for_each(c, &fstack, flink)
-		if (oncurws(c) && i-- == 0)
+		if (cyclable(c) && i-- == 0)
 			return c;
 	return NULL;
 }
@@ -1661,8 +1679,9 @@ ncandidates(void)
 {
 	Client *c;
 	int n = 0;
+
 	wl_list_for_each(c, &fstack, flink)
-		n += oncurws(c);
+		n += cyclable(c);
 	return n;
 }
 
@@ -1672,19 +1691,20 @@ drawswitcher(void)
 	Monitor *m = selmon;
 	struct fcft_font *f;
 	float s;
-	int n = ncandidates(), pad, rowh, isz, bw, bh, w, h, i, x, y, ty, first;
+	int n, pad, bp, rowh, isz, bw, bh, w, h, i, y, ty, first;
 	pixman_image_t *img, *ic;
 	uint32_t fg;
 	char lb[LABELSZ];
 	Client *c;
 	Buf *b;
 
-	if (!cycling || !m || !n || m->m.width <= 2 * barwidth || !(f = monfont(m))) {
+	if (!cycling || !(n = ncandidates()) || m->m.width <= 2 * barwidth || !(f = monfont(m))) {
 		wlr_scene_node_set_enabled(&switcher->node, false);
 		return;
 	}
 	s = m->output->scale;
 	pad = (int)(barpad * s);
+	bp = (int)ceilf(borderpx * s);
 	isz = f->height + pad / 2;
 	rowh = isz + pad;
 	w = MIN(switcherwidth, m->m.width - 2 * barwidth);
@@ -1695,13 +1715,9 @@ drawswitcher(void)
 	h = (int)ceilf(bh / s);
 
 	b = newbuf(bw, bh, &img);
-	fillrect(img, barbg, 0, 0, bw, bh);
-	i = -1;
-	wl_list_for_each(c, &fstack, flink) {
-		if (!oncurws(c) || ++i < first)
-			continue;
-		if (i >= first + n)
-			break;
+	fillrect(img, selbg, 0, 0, bw, bh); /* the border */
+	fillrect(img, barbg, bp, bp, bw - 2 * bp, bh - 2 * bp);
+	for (i = first; i < first + n && (c = candidate(i)); i++) {
 		y = pad + (i - first) * rowh;
 		fg = barfg;
 		if (i == cycleidx) {
@@ -1710,12 +1726,12 @@ drawswitcher(void)
 		}
 		y += pad / 2;
 		ty = y + (isz - f->height) / 2;
-		x = pad;
-		if ((ic = icon(c, isz)))
-			drawicon(img, ic, x, y, isz);
+		if ((ic = icon(c->xdg->app_id, isz)))
+			pixman_image_composite32(PIXMAN_OP_OVER, ic, NULL, img, 0, 0, 0, 0,
+				pad, y, isz, isz);
 		else
-			drawtext(img, f, x, ty, bw - pad, label(c, lb), fg);
-		drawtext(img, f, x + isz + pad, ty, bw - pad,
+			drawtext(img, f, pad, ty, bw - pad, label(c->xdg->app_id, lb), fg);
+		drawtext(img, f, pad + isz + pad, ty, bw - pad,
 			c->xdg->title ? c->xdg->title : "", fg);
 	}
 	showbuf(switcher, b, img, m->m.x + (m->m.width - w) / 2,
@@ -1732,7 +1748,7 @@ cycleend(int commit)
 	redraw();
 	if (!commit)
 		return;
-	/* leave+enter so the app forgets the alt press it saw */
+	/* leave+enter so the app forgets the modifier press it saw */
 	wlr_seat_keyboard_notify_clear_focus(seat);
 	focus(c ? c : selclient());
 }
@@ -1746,6 +1762,7 @@ tick(int fd, uint32_t mask, void *data)
 	Monitor *m;
 	FILE *f;
 	uint64_t n;
+	static int mins;
 	int pct, ac, i;
 
 	while (read(fd, &n, sizeof(n)) > 0)
@@ -1756,20 +1773,21 @@ tick(int fd, uint32_t mask, void *data)
 	wl_list_for_each(m, &mons, link)
 		if (!m->font)
 			m->fontscale = 0;
+	if (mins++ % batmins) { /* the battery's first read stalls, e.g. 30 ms */
+		redraw();
+		return 0;
+	}
 	pct = batpct();
 	ac = !(f = batopen("status")) || fgetc(f) != 'D'; /* only Discharging starts with D */
 	if (f)
 		fclose(f);
-	if (pct >= 0 && !(ac && pct > bathide))
+	if (pct >= 0)
 		snprintf(bat, sizeof(bat), "%d%%%s", pct, ac ? batcharging : "");
 	else
 		bat[0] = '\0';
-	batcol = NULL;
-	for (i = 0; pct >= 0 && i < (int)LENGTH(batcolors); i++)
-		if (pct < batcolors[i].below) {
+	for (batcol = NULL, i = LENGTH(batcolors); pct >= 0 && i-- > 0; )
+		if (pct < batcolors[i].below)
 			batcol = &batcolors[i];
-			break;
-		}
 	redraw();
 	return 0;
 }
@@ -1778,53 +1796,175 @@ tick(int fd, uint32_t mask, void *data)
 static Monitor *
 barat(double x, double y)
 {
-	struct wlr_scene_node *n = wlr_scene_node_at(&scene->tree.node, x, y, NULL, NULL);
-	Monitor *m;
-	wl_list_for_each(m, &mons, link)
-		if (n == &m->bar->node)
-			return m;
-	return NULL;
+	Monitor *m = monat(x, y);
+	return m && x < m->m.x + barwidth
+		&& wlr_scene_node_at(&scene->tree.node, x, y, NULL, NULL) == &m->bar->node ? m : NULL;
 }
 
+/* move the focused window to workspace ws, and with follow go there too */
 static void
-barclick(Monitor *m, double ly)
+sendto(int ws, int follow)
 {
-	int y = (int)((ly - m->m.y) * m->output->scale), i;
+	Client *c = selclient();
+
+	if (!c || ws == c->ws || ws < 0 || ws >= NWS)
+		return;
+	selmon->cur[c->ws] = neighbour(c);
+	c->ws = ws;
+	selmon->cur[ws] = c;
+	if (follow)
+		view(&(Arg){ .i = ws });
+	else
+		focus(selclient());
+}
+
+/* the bar entry under the cursor; with core, only a task icon's own pixels, off its edges */
+static Hit *
+hitat(Monitor *m, int core)
+{
+	float s = m->output->scale;
+	int x = (int)((cursor->x - m->m.x) * s), y = (int)((cursor->y - m->m.y) * s);
+	int pad = (int)(barpad * s), isz = (int)ceilf(barwidth * s) - 2 * pad, e = (int)(3 * s), i;
+	pixman_image_t *ic;
+	Hit *h;
+
 	if (drawsrc) { /* hits must not point at windows that just went */
 		wl_event_source_remove(drawsrc);
 		drawnow(NULL);
 	}
 	for (i = 0; i < m->nhits; i++) {
-		if (y < m->hits[i].y0 || y >= m->hits[i].y1)
+		if (y < (h = &m->hits[i])->y0 || y >= h->y1)
 			continue;
-		if (m->hits[i].ws < 0) {
-			caffeinate(NULL);
-			return;
-		}
-		selmon = m;
-		if (m->hits[i].c)
-			focus(m->hits[i].c);
-		else if (m->hits[i].ws != m->ws)
-			view(&(Arg){ .i = m->hits[i].ws });
-		else
-			focus(selclient());
-		return;
+		if (!core)
+			return h;
+		x -= pad; /* drawbar's icon square */
+		y -= h->y0 + pad / 4;
+		if (!(h->c || h->pin) || x < e || y < e || x >= isz - e || y >= isz - e)
+			return NULL;
+		ic = icon(h->c ? h->c->xdg->app_id : h->pin[0], isz); /* a label has no pixels to test */
+		return !ic || pixman_image_get_data(ic)[y * pixman_image_get_stride(ic) / 4 + x] >> 24 ? h : NULL;
 	}
+	return NULL;
+}
+
+/* what a bar entry stands for: its window, its pinned app, or NULL */
+static const void *
+hitkey(Hit *h)
+{
+	return h->c ? (const void *)h->c : (const void *)h->pin;
+}
+
+/* run a menu, MENUCOLS and MENULINES telling it how much fits; a click puts it beside
+ * the bar at the pointer (MENUANCHOR, MENUY) and the pointer on its first item */
+static void
+menuat(Monitor *m, const char *const *cmd, int click)
+{
+	int below = cursor->y - m->w.y > m->w.height / 2;
+	int y = !click ? 0 : below ? m->w.y + m->w.height - (int)cursor->y : (int)cursor->y - m->w.y;
+	char v[16];
+
+	snprintf(v, sizeof(v), "%d", MAX(1, (m->w.width - 2 * menuwarpy) / menucell[0]));
+	setenv("MENUCOLS", v, 1);
+	snprintf(v, sizeof(v), "%d", MAX(1, (m->w.height - y - 2 * menuwarpy) / menucell[1] - 1));
+	setenv("MENULINES", v, 1);
+	if (click) {
+		snprintf(v, sizeof(v), "%d", y);
+		setenv("MENUY", v, 1);
+		setenv("MENUANCHOR", below ? "bottom-left" : "top-left", 1);
+		menuwarp = 1;
+	}
+	selmon = m;
+	launch(&(Arg){ .v = cmd });
+	unsetenv("MENUCOLS");
+	unsetenv("MENULINES");
+	unsetenv("MENUY");
+	unsetenv("MENUANCHOR");
+}
+
+static void
+menu(const Arg *arg)
+{
+	if (selmon)
+		menuat(selmon, arg->v, 0);
+}
+
+/* an open app: left drags it along, right opens another, middle closes it;
+ * empty bar: left splits beside, right below, middle closes the focused window; clock, battery or the current workspace:
+ * left the launcher, right the clipboard, middle the power menu */
+static void
+barclick(Monitor *m, uint32_t button)
+{
+	Hit *h = hitat(m, 0);
+	const void *was = hovered;
+	const char *id;
+	size_t i;
+
+	if (h) /* hover must not act on it again */
+		hovered = hitkey(h);
+	if (!h && (selmon = m) && button == BTN_MIDDLE) {
+		killclient(NULL);
+	} else if (!h) {
+		togglesplit(&(Arg){ .i = button == BTN_RIGHT ? 2 : 1 });
+		focus(selclient());
+	} else if (h->c && button == BTN_LEFT) {
+		focus(h->c);
+		dragging = h->c;
+		wlr_cursor_set_xcursor(cursor, cursor_mgr, "grabbing");
+	} else if (h->c && button == BTN_MIDDLE) {
+		wlr_xdg_toplevel_send_close(top(h->c)->xdg);
+	} else if (h->c) {
+		id = h->c->xdg->app_id ? h->c->xdg->app_id : "";
+		for (i = 0; i < LENGTH(pinned) && strcmp(id, pinned[i][0]); i++)
+			;
+		if (i < LENGTH(pinned)) /* other apps' commands are unknown */
+			launch(&(Arg){ .v = pinned[i] + 1 });
+		else
+			focus(h->c);
+	} else if (h->pin) {
+		if (was != h->pin) /* else hovering launched it already */
+			launch(&(Arg){ .v = h->pin + 1 });
+	} else if (h->ws < 0 || h->ws == m->ws)
+		menuat(m, button == BTN_LEFT ? menucmd : button == BTN_RIGHT ? clipcmd : powermenu, 1);
+	else if ((selmon = m) && button != BTN_LEFT) /* right follows the window, middle stays */
+		sendto(h->ws, button == BTN_RIGHT);
+	else
+		view(&(Arg){ .i = h->ws });
+}
+
+static int
+barhover(void *data)
+{
+	Monitor *m;
+	Hit *h;
+
+	if (cycling || dragging || !(m = barat(cursor->x, cursor->y)) || !(h = hitat(m, 1))
+			|| hovered == hitkey(h))
+		return 0;
+	hovered = hitkey(h); /* one launch per visit, however slow */
+	if (h->c)
+		focus(h->c);
+	else
+		launch(&(Arg){ .v = h->pin + 1 });
+	return 0;
 }
 
 /* commands */
 static void
 cycle(const Arg *arg)
 {
-	int n = ncandidates();
-	if (!n)
-		return;
-	if (!cycling) {
-		cycling = 1;
+	Client *c = selclient();
+	int n;
+
+	if (!cycling) { /* the size of arg->i picks the windows */
+		cyclemode = abs(arg->i);
+		snprintf(cycleid, sizeof(cycleid), "%s", c && c->xdg->app_id ? c->xdg->app_id : "");
 		cycleidx = 0;
 		cyclemods = keymods & ~WLR_MODIFIER_SHIFT; /* released = commit */
 	}
-	cycleidx = ((cycleidx + arg->i) % n + n) % n;
+	if (!(n = ncandidates()))
+		return;
+	cycling = 1;
+	cycleidx = ((cycleidx + (arg->i > 0 ? 1 : -1)) % n + n) % n;
 	if (cyclemods)
 		redraw();
 	else
@@ -1886,7 +2026,7 @@ checkidle(void)
 	struct wlr_surface *s;
 	struct wlr_xdg_popup *p;
 	Client *c;
-	int on = 0;
+	int on;
 
 	if (!(on = caffeine) && !locked && !asleep)
 		wl_list_for_each(in, &inhibitmgr->inhibitors, link) {
@@ -1894,7 +2034,7 @@ checkidle(void)
 			while ((p = wlr_xdg_popup_try_from_wlr_surface(s)) && p->parent)
 				s = wlr_surface_get_root_surface(p->parent);
 			c = clientfromsurface(s);
-			on |= !c || (c->mon && visible(c));
+			on |= !c || (root(c)->mon && visible(c));
 		}
 	wlr_idle_notifier_v1_set_inhibited(idle, on);
 }
@@ -1948,8 +2088,14 @@ focusorspawn(const Arg *arg)
 static void
 focusstep(const Arg *arg)
 {
-	Client *c = selclient(), *n;
-	if (c && (n = adjacent(c, arg->i)))
+	Client *c = selclient(), *n, *t;
+
+	if (!c)
+		return;
+	if (!(n = adjacent(c, arg->i))) /* wrap to the far end */
+		for (n = c; (t = adjacent(n, -arg->i)); n = t)
+			;
+	if (n != c)
 		focus(n);
 }
 
@@ -1977,8 +2123,6 @@ movestep(const Arg *arg)
 static void
 quit(const Arg *arg)
 {
-	if (locked)
-		return;
 	quitting = 1;
 	wl_display_terminate(dpy);
 }
@@ -2034,34 +2178,34 @@ launch(const Arg *arg)
 	spawn(&(Arg){ .v = argv });
 }
 
-/* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them); the rest quit */
+/* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them);
+ * SIGUSR2 quits as quit does and SIGRTMIN toggles caffeine, e.g. from the power menu;
+ * the rest quit with an error */
 static int
 onsignal(int sig, void *data)
 {
 	if (sig == SIGUSR1)
-		poweroutputs(0);
+		displayoff(NULL);
+	else if (sig == SIGUSR2)
+		quit(NULL);
+	else if (sig == SIGRTMIN)
+		caffeinate(NULL);
 	else
 		wl_display_terminate(dpy);
 	return 0;
 }
 
 static void
-spawnsh(const char *cmd)
+tag(const Arg *arg)
 {
-	if (cmd)
-		spawn(&(Arg){ .v = (const char *[]){ "/bin/sh", "-c", cmd, NULL } });
+	sendto(arg->i, 1);
 }
 
 static void
-tag(const Arg *arg)
+tagstep(const Arg *arg)
 {
-	Client *c = selclient();
-	if (!c || arg->i == c->ws || arg->i < 0 || arg->i >= NWS)
-		return;
-	selmon->cur[c->ws] = neighbour(c);
-	c->ws = arg->i;
-	selmon->cur[c->ws] = c;
-	view(arg);
+	if (selmon) /* wraps, as wsstep */
+		sendto((selmon->ws + arg->i + NWS) % NWS, 1);
 }
 
 static void
@@ -2069,7 +2213,7 @@ togglefullscreen(const Arg *arg)
 {
 	Client *c = selclient();
 	if (c)
-		setfullscreen(c, !c->fullscreen);
+		setfullscreen(c, !c->xdg->scheduled.fullscreen);
 }
 
 static void
@@ -2084,8 +2228,24 @@ togglesplit(const Arg *arg)
 {
 	if (!selmon)
 		return;
-	selmon->split[selmon->ws] ^= 1;
+	selmon->split[selmon->ws] = selmon->split[selmon->ws] == arg->i ? 0 : arg->i;
 	arrange(selmon);
+}
+
+static void
+setratio(Monitor *m, int r)
+{
+	if (m->ratio[m->ws] == (r = MIN(400, MAX(-400, r))))
+		return;
+	m->ratio[m->ws] = r;
+	arrange(m);
+}
+
+static void
+resizesplit(const Arg *arg)
+{
+	if (selmon && selmon->split[selmon->ws])
+		setratio(selmon, selmon->ratio[selmon->ws] + arg->i);
 }
 
 static void
@@ -2098,17 +2258,14 @@ view(const Arg *arg)
 		ws = selmon->prevws;
 	selmon->prevws = selmon->ws;
 	selmon->ws = ws;
-	if (!selmon->cur[ws])
-		selmon->cur[ws] = firstonws(selmon, ws);
 	focus(selmon->cur[ws]);
 }
 
-/* 0 goes back to the previous workspace, as view() does for the current one */
 static void
 wsstep(const Arg *arg)
 {
-	if (selmon)
-		view(&(Arg){ .i = selmon->ws + arg->i });
+	if (selmon) /* wraps; 0 is the previous workspace */
+		view(&(Arg){ .i = (selmon->ws + arg->i + NWS) % NWS });
 }
 
 /* input */
@@ -2139,11 +2296,8 @@ keypress(struct wl_listener *l, void *data)
 	size_t j;
 
 	keymods = CLEANMASK(wlr_keyboard_get_modifiers(k->kb));
-	active();
-	if (asleep && pressed) { /* the waking key is not typed */
-		poweroutputs(1);
+	if (pressed ? wake() : (active(), 0)) /* the waking key is not typed */
 		return;
-	}
 	n = xkb_state_key_get_syms(k->kb->xkb_state, code, &syms);
 	for (i = 0; pressed && i < n; i++) {
 		if (session && syms[i] >= XKB_KEY_XF86Switch_VT_1 && syms[i] <= XKB_KEY_XF86Switch_VT_12) {
@@ -2162,13 +2316,14 @@ keypress(struct wl_listener *l, void *data)
 	/* cycling: only cycle runs, presses are swallowed; locked: only LOCKED bindings */
 	handled = cycling && pressed;
 	for (i = 0; i < n; i++) {
-		if (cycling && (pressed ? syms[i] == XKB_KEY_Escape : (modmask(syms[i]) & cyclemods) != 0)) {
-			cycleend(!pressed); /* swallowed: the app never sees a lone alt */
+		if (cycling && !pressed && (modmask(syms[i]) & cyclemods)) {
+			cycleend(1); /* swallowed: the app never sees a lone modifier */
 			return;
 		}
 		for (j = 0; pressed && j < LENGTH(keys); j++)
 			if (syms[i] == keys[j].keysym && keymods == (keys[j].mod & ~LOCKED)
 					&& (cycling ? keys[j].func == cycle : !locked || keys[j].mod & LOCKED)) {
+				menuwarp = 0; /* menus from keys stay where they open */
 				keys[j].func(&keys[j].arg);
 				handled = 1;
 			}
@@ -2276,7 +2431,7 @@ clickfocus(struct wlr_surface *s)
 	if (ls && ls->data && ondemand(ls->data)) {
 		focuslayer = ls->data;
 		refocus();
-	} else if (c && c->mon && (root(c) != selclient() || focuslayer)) {
+	} else if (c && root(c)->mon && (root(c) != selclient() || focuslayer)) {
 		focus(c);
 	}
 }
@@ -2285,14 +2440,36 @@ static void
 motionnotify(uint32_t time)
 {
 	struct wlr_surface *surface;
+	Monitor *m;
 	double sx, sy;
+	int moved = time != 0; /* not a re-check after a layout change */
+	int i;
+	Client *c;
+	Hit *h;
 
+	scrollpicked &= !moved;
 	if (!time) {
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		time = now.tv_sec * 1000 + now.tv_nsec / 1000000;
 	}
-	wlr_scene_node_set_position(&layers[LyrDrag]->node, (int)cursor->x, (int)cursor->y);
+	if (seat->drag)
+		wlr_scene_node_set_position(&layers[LyrDrag]->node, (int)cursor->x, (int)cursor->y);
+	if (resizing && moved)
+		setratio(resizing, (resizing->split[resizing->ws] == 2
+			? (cursor->y - resizing->w.y) / resizing->w.height
+			: (cursor->x - resizing->w.x) / resizing->w.width) * 1000 - 500);
+	/* a dragged bar icon swaps places with the one it passes over */
+	if (dragging && moved && (m = barat(cursor->x, cursor->y)) && (h = hitat(m, 0)) && h->c
+			&& h->c != dragging && h->c->mon == dragging->mon && h->c->ws == dragging->ws) {
+		for (i = 0; i < m->nhits && m->hits[i].c != dragging; i++)
+			;
+		wl_list_remove(&dragging->link);
+		wl_list_insert(h > &m->hits[i] ? &h->c->link : h->c->link.prev, &dragging->link);
+		arrange(m);
+	}
+	if (resizing || dragging) /* the drag owns the pointer and its cursor */
+		return;
 	if (seat->pointer_state.button_count && seat->pointer_state.focused_surface && !seat->drag) {
 		/* over it still, its origin afresh: it may have moved since the press */
 		if (surfaceat(cursor->x, cursor->y, &sx, &sy) == seat->pointer_state.focused_surface)
@@ -2303,21 +2480,63 @@ motionnotify(uint32_t time)
 	if (!(surface = surfaceat(cursor->x, cursor->y, &sx, &sy))) {
 		if (!locked)
 			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+		if (moved && (m = barat(cursor->x, cursor->y)) && hitat(m, 1))
+			wl_event_source_timer_update(hovertimer, hoverdelay);
+		else if (moved)
+			hovered = NULL;
 		wlr_seat_pointer_notify_clear_focus(seat);
 		return;
 	}
 	grabx = cursor->x - sx;
 	graby = cursor->y - sy;
+	hovered = NULL;
 	wlr_seat_pointer_notify_enter(seat, surface, sx, sy);
 	wlr_seat_pointer_notify_motion(seat, time, sx, sy);
+	/* a split's halves follow the pointer, unless switching or in a menu */
+	if (moved && !focuslayer && !cycling
+			&& seat->keyboard_state.grab == seat->keyboard_state.default_grab
+			&& (c = clientfromsurface(wlr_surface_get_root_surface(surface)))
+			&& (c = root(c))->mon && c != selclient() && half(c))
+		focus(c);
 }
 
 static void
 motionrelative(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_motion_event *ev = data;
+	double x = cursor->x + ev->delta_x, y = cursor->y + ev->delta_y;
+	struct wlr_box b;
+	Monitor *m;
+	Client *c;
+	int h, d, ws;
+
 	wake();
 	wlr_cursor_move(cursor, &ev->pointer->base, ev->delta_x, ev->delta_y);
+	/* pushing on past an edge steps through apps (sideways) or workspaces; a pause forgets it */
+	if (ev->time_msec - edgetime > 250)
+		edgex = edgey = 0;
+	edgetime = ev->time_msec;
+	edgex = x != cursor->x ? edgex + x - cursor->x : 0;
+	edgey = y != cursor->y ? edgey + y - cursor->y : 0;
+	if (MAX(fabs(edgex), fabs(edgey)) >= edgeresist && !locked && !resizing && !dragging
+			&& !cycling && !seat->pointer_state.button_count
+			&& (m = monat(cursor->x, cursor->y))) {
+		if (m != selmon) /* act on the monitor pushed against */
+			focus((selmon = m)->cur[m->ws]);
+		h = fabs(edgex) > fabs(edgey);
+		d = (h ? edgex : edgey) > 0 ? +1 : -1;
+		c = selclient();
+		ws = selmon->ws;
+		(h ? focusstep : wsstep)(&(Arg){ .i = d });
+		edgex = edgey = 0;
+		/* come in from the opposite edge of what is now focused, if anything changed */
+		if (c != selclient() || ws != selmon->ws) {
+			b = (c = selclient()) ? clientbox(c) : selmon->w;
+			wlr_cursor_warp_closest(cursor, NULL,
+				h ? (d > 0 ? b.x : b.x + b.width - 1) : cursor->x,
+				h ? cursor->y : (d > 0 ? b.y : b.y + b.height - 1));
+		}
+	}
 	motionnotify(ev->time_msec);
 }
 
@@ -2328,6 +2547,28 @@ motionabsolute(struct wl_listener *l, void *data)
 	wake();
 	wlr_cursor_warp_absolute(cursor, &ev->pointer->base, ev->x, ev->y);
 	motionnotify(ev->time_msec);
+}
+
+/* the monitor whose split divider is under the cursor, with nothing drawn over it */
+static Monitor *
+ondivider(void)
+{
+	Monitor *m = monat(cursor->x, cursor->y);
+	struct wlr_scene_node *n = wlr_scene_node_at(&scene->tree.node, cursor->x, cursor->y, NULL, NULL);
+	int d;
+
+	if (!m || !m->cur[m->ws] || !half(m->cur[m->ws]))
+		return NULL;
+	if (n && n != &border->node) { /* only a wallpaper may show through the gap */
+		while (n->parent != &scene->tree)
+			n = &n->parent->node;
+		if (n != &layers[LyrBg]->node && n != &layers[LyrBottom]->node)
+			return NULL;
+	}
+	d = m->split[m->ws] == 2
+		? m->w.y + m->w.height * (500 + m->ratio[m->ws]) / 1000 - (int)cursor->y
+		: m->w.x + m->w.width * (500 + m->ratio[m->ws]) / 1000 - (int)cursor->x;
+	return abs(d) <= 2 * borderpx ? m : NULL;
 }
 
 static void
@@ -2343,27 +2584,102 @@ buttonpress(struct wl_listener *l, void *data)
 	if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED) {
 		if (swallowed & bit) {
 			swallowed &= ~bit;
+			if (resizing || dragging) { /* re-enter, so the surface below sets its cursor again */
+				resizing = NULL;
+				dragging = NULL;
+				wlr_seat_pointer_notify_clear_focus(seat);
+				motionnotify(0);
+			}
 			return;
 		}
 	} else if (woke) {
 		swallowed |= bit;
 		return;
-	} else if (!locked && (m = barat(cursor->x, cursor->y))) {
-		swallowed |= bit;
-		barclick(m, cursor->y);
+	} else if (focuslayer && exclusive(focuslayer) && (!(s = surfaceat(cursor->x, cursor->y, &sx, &sy))
+			|| wlr_surface_get_root_surface(s) != focuslayer->ls->surface)) {
+		swallowed |= bit; /* a click outside a menu closes it and does nothing else */
+		wlr_layer_surface_v1_destroy(focuslayer->ls);
 		return;
-	} else if (!locked && (s = surfaceat(cursor->x, cursor->y, &sx, &sy))) {
+	} else if ((m = barat(cursor->x, cursor->y))) {
+		swallowed |= bit;
+		barclick(m, ev->button);
+		return;
+	} else if ((resizing = ondivider())) {
+		swallowed |= bit;
+		wlr_cursor_set_xcursor(cursor, cursor_mgr,
+			resizing->split[resizing->ws] == 2 ? "row-resize" : "col-resize");
+		return;
+	} else if ((s = surfaceat(cursor->x, cursor->y, &sx, &sy))) {
 		clickfocus(wlr_surface_get_root_surface(s));
 	}
 	wlr_seat_pointer_notify_button(seat, ev->time_msec, ev->button, ev->state);
+}
+
+/* focus app id's next instance by creation, wherever it is, wrapping; 0 if it has no other */
+static int
+instancestep(const char *id, int dir)
+{
+	Client *c, *cur = selclient(), *next = NULL, *end = NULL;
+	unsigned long s;
+	int n = 0;
+
+	if (!cur || !cur->xdg->app_id || strcmp(cur->xdg->app_id, id))
+		cur = NULL;
+	s = cur ? cur->seq : dir > 0 ? 0 : ULONG_MAX;
+	wl_list_for_each(c, &clients, link) {
+		if (!c->mon || !c->xdg->app_id || strcmp(c->xdg->app_id, id))
+			continue;
+		n++;
+		if (dir > 0 ? c->seq > s && (!next || c->seq < next->seq)
+				: c->seq < s && (!next || c->seq > next->seq))
+			next = c;
+		if (!end || (dir > 0 ? c->seq < end->seq : c->seq > end->seq))
+			end = c;
+	}
+	if (n < 2)
+		return 0;
+	focus(next ? next : end);
+	return 1;
 }
 
 static void
 axisnotify(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_axis_event *ev = data;
+	Monitor *m;
+	Hit *h;
+	int d;
+
 	if (wake())
 		return;
+	if (!ev->delta) /* fingers lifted */
+		barscroll = 0;
+	if (!cycling && (m = barat(cursor->x, cursor->y))) {
+		if (ev->orientation != WL_POINTER_AXIS_VERTICAL_SCROLL)
+			return;
+		if (!scrollpicked) {
+			scrollpicked = 1;
+			h = hitat(m, 0);
+			scrollwhat = !h || h->c || h->pin ? 0 : h->ws >= 0 ? 1 : h->ws == -2 ? 2 : 3;
+			snprintf(scrollid, sizeof(scrollid), "%s",
+				h && h->c && h->c->xdg->app_id ? h->c->xdg->app_id : "");
+		}
+		/* a wheel's 120ths of a notch: a notch is one step */
+		if (fabs(barscroll += ev->delta_discrete ? ev->delta_discrete * swipethresh[0]
+				/ WLR_POINTER_AXIS_DISCRETE_STEP : ev->delta) >= swipethresh[0]) {
+			selmon = m;
+			d = barscroll > 0 ? +1 : -1;
+			if (scrollwhat == 1)
+				wsstep(&(Arg){ .i = d });
+			else if (scrollwhat > 1) /* the way the fingers or wheel went, natural or not */
+				spawn(&(Arg){ .v = scrollcmds[scrollwhat - 2][ev->relative_direction
+					== WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED ? d < 0 : d > 0] });
+			else if (!*scrollid || !instancestep(scrollid, d))
+				focusstep(&(Arg){ .i = d });
+			barscroll = 0;
+		}
+		return;
+	}
 	wlr_seat_pointer_notify_axis(seat, ev->time_msec, ev->orientation, ev->delta,
 		ev->delta_discrete, ev->source, ev->relative_direction);
 }
@@ -2400,10 +2716,10 @@ swipeupdate(struct wl_listener *l, void *data)
 	swipedx += ev->dx;
 	swipedy += ev->dy;
 	h = fabs(swipedx) > fabs(swipedy);
-	if (fabs(d = h ? swipedx : swipedy) < swipethresh || fabs(swipedx) == fabs(swipedy))
+	if (fabs(d = h ? swipedx : swipedy) < swipethresh[h] || fabs(swipedx) == fabs(swipedy))
 		return;
 	(h ? focusstep : wsstep)(&(Arg){ .i = (d < 0) == !!swipenatural ? +1 : -1 });
-	swiping = 2;
+	swipedx = swipedy = 0;
 }
 
 static void
@@ -2419,7 +2735,7 @@ static void
 pinchbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_begin_event *ev = data;
-	if ((gesturedrop = wake()))
+	if ((swiping = wake()))
 		return;
 	wlr_pointer_gestures_v1_send_pinch_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
@@ -2428,7 +2744,7 @@ static void
 pinchupdate(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_update_event *ev = data;
-	if (gesturedrop)
+	if (swiping)
 		return;
 	wlr_pointer_gestures_v1_send_pinch_update(gestures, seat, ev->time_msec,
 		ev->dx, ev->dy, ev->scale, ev->rotation);
@@ -2438,16 +2754,16 @@ static void
 pinchend(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_pinch_end_event *ev = data;
-	if (!gesturedrop)
+	if (!swiping)
 		wlr_pointer_gestures_v1_send_pinch_end(gestures, seat, ev->time_msec, ev->cancelled);
-	gesturedrop = 0;
+	swiping = 0;
 }
 
 static void
 holdbegin(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_hold_begin_event *ev = data;
-	if ((gesturedrop = wake()))
+	if ((swiping = wake()))
 		return;
 	wlr_pointer_gestures_v1_send_hold_begin(gestures, seat, ev->time_msec, ev->fingers);
 }
@@ -2456,9 +2772,9 @@ static void
 holdend(struct wl_listener *l, void *data)
 {
 	struct wlr_pointer_hold_end_event *ev = data;
-	if (!gesturedrop)
+	if (!swiping)
 		wlr_pointer_gestures_v1_send_hold_end(gestures, seat, ev->time_msec, ev->cancelled);
-	gesturedrop = 0;
+	swiping = 0;
 }
 
 static void
@@ -2491,6 +2807,7 @@ static void
 startdrag(struct wl_listener *l, void *data)
 {
 	struct wlr_drag *drag = data;
+	wlr_scene_node_set_position(&layers[LyrDrag]->node, (int)cursor->x, (int)cursor->y);
 	if (drag->icon)
 		wlr_scene_drag_icon_create(layers[LyrDrag], drag->icon);
 }
@@ -2592,7 +2909,6 @@ outputdestroy(struct wl_listener *l, void *data)
 {
 	Monitor *m = wl_container_of(l, m, destroy), *other = NULL;
 	LayerSurface *ls, *tmp;
-	Client *c;
 
 	wl_list_for_each_safe(ls, tmp, &layersurfs, link)
 		if (ls->mon == m) {
@@ -2603,6 +2919,8 @@ outputdestroy(struct wl_listener *l, void *data)
 		wl_list_remove(&m->locksurf_destroy.link);
 		wlr_scene_node_destroy(&m->locktree->node);
 	}
+	if (resizing == m)
+		resizing = NULL;
 	wl_list_remove(&m->frame.link);
 	wl_list_remove(&m->request_state.link);
 	wl_list_remove(&m->destroy.link);
@@ -2610,9 +2928,6 @@ outputdestroy(struct wl_listener *l, void *data)
 	if (!wl_list_empty(&mons))
 		other = wl_container_of(mons.next, other, link);
 	movemon(m, other);
-	wl_list_for_each(c, &dialogs, link)
-		if (c->mon == m)
-			c->mon = other;
 	if (selmon == m)
 		selmon = other;
 	wlr_scene_node_destroy(&m->bar->node);
@@ -2698,8 +3013,9 @@ setup(void)
 	if (!(dpy = wl_display_create()))
 		die("cannot create display");
 	loop = wl_display_get_event_loop(dpy);
-	for (i = 0; i < (int)LENGTH(sigs); i++)
-		if (!(srcs[i] = wl_event_loop_add_signal(loop, sigs[i], onsignal, NULL)))
+	for (i = 0; i <= (int)LENGTH(sigs); i++) /* SIGRTMIN is no constant */
+		if (!(srcs[i] = wl_event_loop_add_signal(loop, i < (int)LENGTH(sigs) ? sigs[i] : SIGRTMIN,
+				onsignal, NULL)))
 			die("cannot handle signals");
 	if (!(backend = wlr_backend_autocreate(loop, &session)))
 		die("cannot create backend");
@@ -2715,6 +3031,9 @@ setup(void)
 		layers[i] = wlr_scene_tree_create(&scene->tree);
 	switcher = wlr_scene_buffer_create(layers[LyrSwitcher], NULL);
 	lockbg = wlr_scene_rect_create(layers[LyrLock], 1, 1, (float[4]){ 0, 0, 0, 1 });
+	border = wlr_scene_rect_create(layers[LyrTile], 1, 1, (float[4]){ (selbg >> 24) / 255.0f,
+		(selbg >> 16 & 0xff) / 255.0f, (selbg >> 8 & 0xff) / 255.0f, 1 });
+	wlr_scene_node_set_enabled(&border->node, false);
 	wlr_scene_node_set_enabled(&lockbg->node, false);
 	output_layout = wlr_output_layout_create(dpy);
 	scene_layout = wlr_scene_attach_output_layout(scene, output_layout);
@@ -2794,15 +3113,15 @@ setup(void)
 	fcft_init(FCFT_LOG_COLORIZE_AUTO, false, FCFT_LOG_CLASS_ERROR);
 	initdatadirs();
 	if ((tickfd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) < 0
-			|| !(srcs[LENGTH(sigs)] = wl_event_loop_add_fd(loop, tickfd, WL_EVENT_READABLE, tick, NULL)))
-		die("cannot create clock timer");
+			|| !(srcs[LENGTH(sigs) + 1] = wl_event_loop_add_fd(loop, tickfd, WL_EVENT_READABLE, tick, NULL))
+			|| !(hovertimer = wl_event_loop_add_timer(loop, barhover, NULL)))
+		die("cannot create timers");
 }
 
 int
 main(int argc, char *argv[])
 {
 	const char *sock, *startcmd = NULL;
-	Icon *ic;
 	size_t i;
 	int c;
 
@@ -2832,9 +3151,10 @@ main(int argc, char *argv[])
 	setenv("XDG_CURRENT_DESKTOP", "moonchild", 0);
 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 	tick(tickfd, 0, NULL);
-	for (i = 0; i < LENGTH(autostart); i++)
-		spawnsh(autostart[i]);
-	spawnsh(startcmd);
+	for (i = 0; autostart[i]; i++)
+		spawn(&(Arg)SHCMD(autostart[i]));
+	if (startcmd)
+		spawn(&(Arg)SHCMD(startcmd));
 
 	wl_display_run(dpy);
 
@@ -2852,13 +3172,11 @@ main(int argc, char *argv[])
 		wl_event_source_remove(srcs[i]);
 	if (drawsrc)
 		wl_event_source_remove(drawsrc);
+	wl_event_source_remove(hovertimer);
 	wl_display_destroy(dpy);
 	close(tickfd);
-	while (icons) {
-		ic = icons;
-		icons = ic->next;
-		iconfree(ic);
-	}
+	for (i = 0; i < ICONCACHE; i++)
+		iconfree(&icons[i]);
 	fcft_fini();
 	return quitting ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:

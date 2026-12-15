@@ -8,7 +8,7 @@ arch=(x86_64)
 url='https://github.com/tslight/moonchild'
 license=(ISC)
 depends=(glibc wlroots0.20 wayland libxkbcommon libinput pixman fcft libpng
-         foot wmenu waylock wireplumber brightnessctl grim slurp
+         foot fuzzel waylock wireplumber brightnessctl grim slurp
          wl-clipboard cliphist wlsunset swayidle ttf-dejavu ttf-dejavu-nerd)
 makedepends=(git libdrm wayland-protocols)
 optdepends=('emacs: editor binding (MOD+e)'
