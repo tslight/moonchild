@@ -7,10 +7,10 @@ pkgdesc='Suckless scrolling Wayland compositor'
 arch=(x86_64)
 url='https://github.com/tslight/moonchild'
 license=(ISC)
-depends=(glibc wlroots0.20 wayland libxkbcommon libinput pixman fcft libpng
+depends=(glibc wlroots0.20 wayland libxkbcommon libinput ivory
          foot fuzzel waylock wireplumber brightnessctl grim slurp
-         wl-clipboard cliphist wlsunset swayidle ttf-dejavu ttf-dejavu-nerd)
-makedepends=(git libdrm wayland-protocols)
+         wl-clipboard cliphist wlsunset swayidle ttf-dejavu)
+makedepends=(git wayland-protocols)
 optdepends=('emacs: editor binding (MOD+e)'
             'librewolf: browser binding (MOD+w)')
 provides=("$_pkgname")

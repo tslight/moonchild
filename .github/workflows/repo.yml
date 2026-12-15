@@ -1,5 +1,6 @@
-# Build the PKGBUILD on every push to main and publish it, signed, as a
-# pacman repo: the assets of the "repo" release.
+# Test moonchild and ivory on every push and pull request. On main, once the
+# tests pass, build both PKGBUILDs and publish them, signed, as a pacman repo:
+# the assets of the "repo" release, along with lines.json for the README badge.
 #
 #   [moonchild]
 #   SigLevel = Required
@@ -21,14 +22,14 @@ name: repo
 
 on:
   push:
-    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: repo
+  group: repo-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,20 +37,41 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
-      - name: build
+      - name: setup
+        run: pacman -Syu --noconfirm --needed git github-cli sway grim
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - name: dependencies
         run: |
-          pacman -Syu --noconfirm --needed git github-cli
           useradd -m builder
-          git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY" /home/builder/src
-          chown -R builder: /home/builder/src
-          cd /home/builder/src
-          # shellcheck disable=SC2046 # one word per dependency
-          pacman -S --noconfirm --needed --asdeps $(runuser -u builder -- makepkg --printsrcinfo |
-            awk '/^\t(make|check)?depends = /{print $3}')
-          runuser -u builder -- makepkg --noconfirm
+          mv src /home/builder/src
+          git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY_OWNER/ivory" /home/builder/ivory
+          chown -R builder: /home/builder/ivory /home/builder/src
+          for d in ivory src; do
+            cd /home/builder/$d
+            # shellcheck disable=SC2046 # one word per dependency
+            pacman -S --noconfirm --needed --asdeps $(runuser -u builder -- makepkg --printsrcinfo |
+              awk '/^\t(make|check)?depends = /&&$3!="ivory"{print $3}')
+          done
+      - name: test
+        run: |
+          for d in src ivory; do runuser -u builder -- make -C /home/builder/$d test; done
+      - name: build
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
           mkdir /repo
-          cp ./*.pkg.tar.zst /repo
+          # ivory first: moonchild depends on it
+          for d in ivory src; do
+            cd /home/builder/$d
+            runuser -u builder -- makepkg --noconfirm
+            pacman -U --noconfirm --asdeps ./*.pkg.tar.zst
+            cp ./*.pkg.tar.zst /repo
+          done
+          printf '{"schemaVersion":1,"label":"lines","message":"%s","color":"e2a91b","labelColor":"140a2e"}\n' \
+            "$(wc -l < /home/builder/src/moonchild.c)" > /repo/lines.json
       - name: sign
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           REPO_KEY: ${{ secrets.REPO_KEY }}
         shell: bash
@@ -63,6 +85,7 @@ jobs:
           # release assets can't be symlinks
           find . -type l -exec sh -c 'cp --remove-destination "$(readlink -f "$1")" "$1"' _ {} \;
       - name: publish
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

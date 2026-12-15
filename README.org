@@ -1,0 +1,30 @@
+#+HTML: <p align="center"><img src="https://capsule-render.vercel.app/api?type=waving&color=0:140a2e,55:3a1f86,100:e2a91b&height=120&section=header&text=Moonchild&fontSize=56&fontColor=fff1a8&fontAlignY=40&animation=fadeIn" alt="Moonchild" width="100%"></p>
+#+HTML: <p align="center"><img src="assets/moonchild.gif" width="100%" alt="a crescent moon rising over Fantastica, stars twinkling, one of them falling"></p>
+#+HTML: <p align="center"><img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&size=15&pause=1400&color=D16DFF&center=true&vCenter=true&width=640&lines=sick+of+fanta+suckless+scrolling+butterfly+kiosk;built+on+w(obb)l(y)roots;monocle+first.+a+split+if+you+must.;small,+simple,+opinionated,+paradoxical;keeping+the+Black+Lodge+at+bay.+93." alt="small, simple, opinionated, paradoxical"></p>
+#+HTML: <p align="center"><img src="https://img.shields.io/badge/C-suckless-3a1f86?labelColor=140a2e&logo=c&logoColor=fff1a8" alt="C"> <img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgithub.com%2Ftslight%2Fmoonchild%2Freleases%2Fdownload%2Frepo%2Flines.json" alt="lines"> <img src="https://img.shields.io/badge/wlroots-0.20-d16dff?labelColor=140a2e&logo=wayland&logoColor=fff1a8" alt="wlroots 0.20"> <img src="https://img.shields.io/badge/bar-ivory-fdf6e3?labelColor=140a2e" alt="bar: ivory"> <img src="https://img.shields.io/badge/mode-monocle-1abc9c?labelColor=140a2e" alt="monocle"> <img src="https://img.shields.io/badge/the_Black_Lodge-at_bay-e5534b?labelColor=140a2e" alt="the Black Lodge: at bay"> <img src="https://img.shields.io/badge/love_is_the_law-93-a3e635?labelColor=140a2e" alt="93"></p>
+
+* A Prologue
+
+Sick of Fanta Suckless Scrolling Butterfly Kiosk, built on w(obb)l(y)roots...
+
+#+begin_quote
+Yeah, I know. I'm guilty. I understand that. I knew it was a crime, and I did
+it anyway. Shit, why argue? I'm a fucking criminal, look at me.
+#+end_quote
+
+Inspired by dwl's sucklessness & niri's scrolling, Moonchild is my first foray
+into Wayland compositing - hence sticking with "path of least resistance"
+wlroots for the time being...
+
+There's still a long Way to go until we reach the promised Land...
+
+She is designed to be used primarily in monocle mode (although a rudimentary
+split screen mode is available), as a kiosk style scroller.
+
+Ideal for smaller laptop screens or those of us who tend to confine tiling
+shenanigans to our terminals and/or editors.
+
+She aims to be small, simple, opinionated, paradoxical and probably won't be
+understood or enjoyed by a great deal of neophytes!
+
+However, she will keep The Black Lodge at bay for the forseeable future. 93.

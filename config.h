@@ -1,27 +1,10 @@
-static const int barwidth          = 48; /* bar width, logical px */
-static const int barpad            = 8; /* bar padding, logical px */
-static const int borderpx          = 2; /* around the focused half of a split, in selbg */
+static const int borderpx          = 2; /* around the focused half of a split, and the switcher */
 static const double edgeresist     = 200; /* distance pushed past a screen edge to switch */
-static const int hoverdelay        = 100; /* ms resting on a bar icon before it is focused */
-static const char *fonts[]         = { "monospace:size=11:weight=bold" }; /* bar, window switcher */
-static const uint32_t barbg        = 0x000000ff;
-static const uint32_t barfg        = 0xbbbbbbff;
-static const uint32_t statusfg     = 0xffffffff; /* clock, battery, workspace numbers */
-static const uint32_t selbg        = 0x7c3aedff; /* current workspace */
-static const uint32_t selfg        = 0xffffffff;
-static const char *clockfmt[]      = { "%H:%M", "%d/%m" }; /* one line each */
-static const char *battery         = "BAT0"; /* /sys/class/power_supply/ */
-static const char *batcharging     = "+"; /* after the % when not discharging */
-static const int batmins           = 5; /* read the battery every so many minutes */
-static const BatColor batcolors[]  = {
-	/* below %, fg, bg. first match wins, else statusfg on barbg */
-	{ 25, 0xffffffff, 0x8b0000ff },
-	{ 51, 0xffff00ff, 0x000000ff },
-};
-static const int switcherwidth     = 640; /* window switcher width, logical px */
-static const char *wsnames[]       = { "1", "2", "3", "4" };
-/* behind another workspace with 1, 2, .. windows; the last for any more */
-static const uint32_t wsshade[]   = { 0x1a1a1aff, 0x262626ff, 0x323232ff, 0x3c3c3cff, 0x444444ff };
+static const uint32_t selbg        = 0x7c3aedff; /* those borders, the switcher's pick */
+static const uint32_t switcherbg   = 0x000000ff;
+static const int thumbwidth        = 240; /* window switcher thumbnails, logical px */
+static const int switcherpad       = 12; /* around them */
+static const char *wsnames[]       = { "1", "2", "3", "4" }; /* as taskbars show them */
 /* monitors: name, scale (0 = guess from physical size). first match wins */
 static const MonitorRule monrules[] = {
 	/* { "eDP-1", 1.75 }, */
@@ -39,7 +22,7 @@ static const int disable_while_typing = 1;
 static const double accel_speed    = 0.0;  /* -1.0 .. 1.0 */
 /* gestures: N-finger swipe left/right = next/prev window, up/down = workspace */
 static const unsigned swipefingers = 3;
-static const double swipethresh[]  = { 90, 90 }; /* swipe distance per step: vertical (also bar scroll), horizontal */
+static const double swipethresh[]  = { 90, 90 }; /* swipe distance per step: vertical, horizontal */
 static const int swipenatural      = 1; /* content follows fingers */
 
 #define MODKEY WLR_MODIFIER_LOGO
@@ -51,13 +34,12 @@ static const int swipenatural      = 1; /* content follows fingers */
 	"f=\"$d/$(date +%F-%H%M%S).png\"; " cmd " \"$f\" && wl-copy -t image/png <\"$f\"")
 #define LOCKCMD "waylock -fork-on-lock -init-color 0x000000 -input-color 0x7c3aed -fail-color 0xcc0000"
 static const char *lockcmd[] = { "/bin/sh", "-c", LOCKCMD, NULL };
+/* menus: MENUCOLS and MENULINES say how much fits on the screen */
 #define MENUARGS "-f monospace:size=11:weight=bold --minimal-lines -x 8 -y 8 -B 2 -r 0 " \
-	"-b 000000ff -t bbbbbbff -s 7c3aedff -S ffffffff -C 7c3aedff -m ffffffff " \
-	"${MENUY:+-a $MENUANCHOR --y-margin $MENUY --hide-prompt}" /* opened by a click: there */
-static const int menuwarpy = 20;        /* from a menu's top to its first item: -B, -y and half a row */
+	"-b 000000ff -t bbbbbbff -s 7c3aedff -S ffffffff -C 7c3aedff -m ffffffff"
 static const int menucell[] = { 9, 20 }; /* the font's character width, row height in fuzzel */
-/* also a left, right click on the clock, battery or current workspace; the launcher lists as many lines
- * as fuzzel will have apps: those not hidden from desktop files, the first of each id */
+/* the launcher lists as many lines as fuzzel will have apps: those not hidden
+ * from desktop files, the first of each id */
 static const char *menucmd[] = { "/bin/sh", "-c",
 	"n=$(IFS=:; for p in ${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do "
 	"find -L \"$p/applications\" -name '*.desktop' -printf '%P\\t%p\\n' 2>/dev/null; done | awk -F'\\t' "
@@ -70,19 +52,17 @@ static const char *clipcmd[] = { "/bin/sh", "-c",
 	"w=$(cliphist list | wc -L); w=$((w < 10 ? 10 : w < $MENUCOLS ? w + 1 : $MENUCOLS)); "
 	"cliphist list | fuzzel --dmenu -l $MENULINES -w $w -p 'clipboard ' " MENUARGS
 	" | cliphist decode | wl-copy", NULL };
-/* MOD+CTRL+BackSpace, or a middle click on the clock, battery or current workspace;
- * $PPID is moonchild: SIGRTMIN toggles caffeine, SIGUSR2 quits */
+/* $PPID is moonchild: SIGUSR2 quits it to the tty; SIGRTMIN toggles ivory's caffeine */
+#define CAFFEINE "pkill -RTMIN -x ivory"
 static const char *powermenu[] = { "/bin/sh", "-c",
 	"c=$(printf 'lock\\ncaffeine\\nquit\\nlogout\\nsuspend\\nreboot\\npoweroff' | fuzzel --dmenu -l 7 -w 9 "
 	"--hide-prompt " MENUARGS "); "
-	"case $c in lock) " LOCKCMD ";; caffeine) kill -RTMIN $PPID;; quit|logout) kill -USR2 $PPID;; "
+	"case $c in lock) " LOCKCMD ";; caffeine) " CAFFEINE ";; quit) kill -USR2 $PPID;; logout) loginctl terminate-session \"$XDG_SESSION_ID\";; "
 	"suspend|reboot|poweroff) systemctl $c;; esac", NULL };
 static const char *volup[]      = { "wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", "5%+", NULL };
 static const char *voldown[]    = { "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-", NULL };
 static const char *brightup[]   = { "brightnessctl", "-q", "set", "5%+", NULL };
 static const char *brightdown[] = { "brightnessctl", "-q", "set", "5%-", NULL };
-/* scrolling up, down on the battery, the clock */
-static const char *const *scrollcmds[][2] = { { brightup, brightdown }, { volup, voldown } };
 #define WS(KEY, N) \
 	{ MODKEY,      KEY, view, { .i = N } }, \
 	{ MODKEY|CTRL, KEY, tag,  { .i = N } }
@@ -91,12 +71,10 @@ static const char *const *scrollcmds[][2] = { { brightup, brightdown }, { volup,
 static const char *termcmd[] = { "foot",      "foot",      NULL };
 static const char *editcmd[] = { "emacs",     "emacs",     NULL };
 static const char *wwwcmd[]  = { "librewolf", "librewolf", NULL };
-/* always on the bar, dulled while not open on the workspace */
-static const char *const *pinned[] = { termcmd, editcmd, wwwcmd };
-static const int pinalpha         = 0xa0; /* of 0xff */
 
 /* commands run at startup, via /bin/sh -c */
 static const char *autostart[] = {
+	"ivory",
 	"wl-paste --watch cliphist store",
 	"wlsunset -S 09:00 -s 17:00 -T 6000 -t 3500",
 	/* dim at 90s, off at 3m, lock at 5m, suspend at 15m */
@@ -136,7 +114,7 @@ static const Key keys[] = {
 	{ MODKEY,        XKB_KEY_Right,             resizesplit,   { .i = +50 } },
 	{ MODKEY,        XKB_KEY_Up,                resizesplit,   { .i = -50 } },
 	{ MODKEY,        XKB_KEY_Down,              resizesplit,   { .i = +50 } },
-	{ MODKEY,        XKB_KEY_c,                 caffeinate,    { 0 } },
+	{ MODKEY,        XKB_KEY_c,                 spawn,         SHCMD(CAFFEINE) },
 	{ MODKEY,        XKB_KEY_t,                 focusorspawn,  { .v = termcmd } },
 	{ MODKEY,        XKB_KEY_e,                 focusorspawn,  { .v = editcmd } },
 	{ MODKEY,        XKB_KEY_w,                 focusorspawn,  { .v = wwwcmd } },
