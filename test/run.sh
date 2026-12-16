@@ -29,10 +29,10 @@ alive() { kill -0 "$1" 2>/dev/null; }
 dead() { ! alive "$1"; }
 
 WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-c() { env -i PATH="$PATH" XDG_RUNTIME_DIR="$t/run" WAYLAND_DISPLAY="$sock" "$t/wltest" "$@"; }
-# in the background; $bgpid is the client itself, as env execs it
-cbg() { env -i PATH="$PATH" XDG_RUNTIME_DIR="$t/run" WAYLAND_DISPLAY="$sock" "$t/wltest" "$@" &
-	bgpid=$!; pids="$pids $bgpid"; }
+xc() { exec env -i PATH="$PATH" XDG_RUNTIME_DIR="$t/run" WAYLAND_DISPLAY="$sock" "$t/wltest" "$@"; }
+c() { (xc "$@"); }
+# in the background; $bgpid is the client itself, as the subshell execs it
+cbg() { xc "$@" & bgpid=$!; pids="$pids $bgpid"; }
 has() { c state | grep -qx "$1"; }
 hasnt() { ! c state | grep -qx "$1"; }
 talks() { c state > /dev/null; }

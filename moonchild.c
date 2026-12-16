@@ -50,6 +50,7 @@
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
+#include <wlr/util/transform.h>
 #include <xkbcommon/xkbcommon.h>
 
 #define LENGTH(X)        (sizeof X / sizeof X[0])
@@ -59,7 +60,6 @@
 #define LISTEN(E, L, H)  wl_signal_add((E), ((L)->notify = (H), (L)))
 #define LISTEN_STATIC(E, H) do { assert(nstatics < (int)LENGTH(statics)); \
 	LISTEN((E), &statics[nstatics], (H)); nstatics++; } while (0)
-#define ALLEDGES (WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT)
 
 enum { LyrBg, LyrBottom, LyrTile, LyrTop, LyrFS, LyrDialog, LyrOverlay, LyrSwitcher,
 	LyrDrag, LyrLock, NLayers };
@@ -170,6 +170,7 @@ static double edgex, edgey; /* pointer pushed past the layout's edges */
 static uint32_t edgetime;   /* when it last moved */
 static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
 static struct wl_event_source *srcs[LENGTH(sigs) + 2 * NWS + 2]; /* removed at exit */
+_Static_assert(NWS <= 10, "the signals number workspaces up to 10");
 static struct wlr_backend *backend;
 static struct wlr_session *session;
 static struct wlr_renderer *drw;
@@ -357,7 +358,7 @@ tile(Client *c)
 	wlr_xdg_toplevel_set_wm_capabilities(c->xdg,
 		WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN
 		| WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE);
-	wlr_xdg_toplevel_set_tiled(c->xdg, ALLEDGES);
+	wlr_xdg_toplevel_set_tiled(c->xdg, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 	wlr_xdg_toplevel_set_maximized(c->xdg, true);
 }
 
@@ -525,10 +526,9 @@ refocus(void)
 		wlr_seat_keyboard_end_grab(seat); /* a menu's grab would keep the keyboard */
 	if (!s)
 		wlr_seat_keyboard_notify_clear_focus(seat);
-	else if (kb)
-		wlr_seat_keyboard_notify_enter(seat, s, kb->keycodes, kb->num_keycodes, &kb->modifiers);
 	else
-		wlr_seat_keyboard_notify_enter(seat, s, NULL, 0, NULL);
+		wlr_seat_keyboard_notify_enter(seat, s, kb ? kb->keycodes : NULL,
+			kb ? kb->num_keycodes : 0, kb ? &kb->modifiers : NULL);
 }
 
 static int
@@ -784,8 +784,9 @@ static void
 titlenotify(struct wl_listener *l, void *data)
 {
 	Client *c = wl_container_of(l, c, title);
-	if (c->ftl)
-		wlr_foreign_toplevel_handle_v1_set_title(c->ftl, c->xdg->title ? c->xdg->title : "");
+	const char *t = c->xdg->title ? c->xdg->title : "";
+	if (c->ftl && (!c->ftl->title || strcmp(c->ftl->title, t))) /* clients repeat them */
+		wlr_foreign_toplevel_handle_v1_set_title(c->ftl, t);
 }
 
 static void
@@ -945,7 +946,7 @@ activate(struct wl_listener *l, void *data)
 {
 	struct wlr_xdg_activation_v1_request_activate_event *ev = data;
 	Client *c = clientfromsurface(ev->surface);
-	if (c && root(c)->mon && ev->token->seat) /* no focus stealing */
+	if (c && root(c)->mon && ev->token->seat && !locked) /* no focus stealing */
 		focus(c);
 }
 
@@ -1078,8 +1079,9 @@ checklocked(void)
 	wlr_session_lock_v1_send_locked(curlock);
 }
 
+/* also the lock's destroy listener: destroyed without unlock, it stays locked */
 static void
-endlock(void)
+endlock(struct wl_listener *l, void *data)
 {
 	wl_list_remove(&lock_newsurf.link);
 	wl_list_remove(&lock_unlock.link);
@@ -1091,17 +1093,11 @@ endlock(void)
 static void
 unlocknotify(struct wl_listener *l, void *data)
 {
-	endlock();
+	endlock(NULL, NULL);
 	locked = 0;
 	wlr_scene_node_set_enabled(&lockbg->node, false);
 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 	focus(selclient());
-}
-
-static void
-lockdestroynotify(struct wl_listener *l, void *data)
-{
-	endlock(); /* destroyed without unlock: stay locked */
 }
 
 static void
@@ -1159,7 +1155,7 @@ newlock(struct wl_listener *l, void *data)
 	refocus();
 	LISTEN(&lock->events.new_surface, &lock_newsurf, newlocksurface);
 	LISTEN(&lock->events.unlock, &lock_unlock, unlocknotify);
-	LISTEN(&lock->events.destroy, &lock_destroy, lockdestroynotify);
+	LISTEN(&lock->events.destroy, &lock_destroy, endlock);
 	checklocked();
 }
 
@@ -1203,22 +1199,32 @@ switcherrect(uint32_t col, int x, int y, int w, int h)
 
 struct thumb { int x, y; double k; struct wlr_box g; };
 
-/* one surface of a window, e.g. firefox draws into a subsurface, clipped to its geometry */
+/* one surface of a window, e.g. firefox draws into a subsurface, clipped to its
+ * geometry as the scene clips one, through its viewport and transform */
 static void
 thumbsurface(struct wlr_surface *s, int sx, int sy, void *data)
 {
 	struct thumb *t = data;
 	struct wlr_scene_buffer *sb;
+	struct wlr_surface_state *st = &s->current;
+	struct wlr_fbox src;
 	struct wlr_box b;
-	double fx, fy;
+	int bw = st->buffer_width, bh = st->buffer_height;
 
-	if (!s->buffer || s->current.width <= 0 || s->current.height <= 0
-			|| !wlr_box_intersection(&b, &t->g, &(struct wlr_box){ sx, sy, s->current.width, s->current.height }))
+	if (!s->buffer || st->width <= 0 || st->height <= 0
+			|| !wlr_box_intersection(&b, &t->g, &(struct wlr_box){ sx, sy, st->width, st->height }))
 		return;
-	fx = (double)s->buffer->base.width / s->current.width; /* buffer pixels per surface unit */
-	fy = (double)s->buffer->base.height / s->current.height;
+	wlr_surface_get_buffer_source_box(s, &src);
+	wlr_fbox_transform(&src, &src, st->transform, bw, bh);
+	wlr_output_transform_coords(st->transform, &bw, &bh);
+	src.x += (b.x - sx) * src.width / st->width;
+	src.y += (b.y - sy) * src.height / st->height;
+	src.width *= (double)b.width / st->width;
+	src.height *= (double)b.height / st->height;
+	wlr_fbox_transform(&src, &src, wlr_output_transform_invert(st->transform), bw, bh);
 	sb = wlr_scene_buffer_create(switcher, &s->buffer->base);
-	wlr_scene_buffer_set_source_box(sb, &(struct wlr_fbox){ (b.x - sx) * fx, (b.y - sy) * fy, b.width * fx, b.height * fy });
+	wlr_scene_buffer_set_source_box(sb, &src);
+	wlr_scene_buffer_set_transform(sb, st->transform);
 	wlr_scene_buffer_set_dest_size(sb, MAX(1, (int)(b.width * t->k)), MAX(1, (int)(b.height * t->k)));
 	wlr_scene_node_set_position(&sb->node, t->x + (int)((b.x - t->g.x) * t->k), t->y + (int)((b.y - t->g.y) * t->k));
 }
@@ -1567,20 +1573,28 @@ launch(const Arg *arg)
 /* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them);
  * SIGUSR2 quits as quit does, e.g. from the power menu; SIGRTMIN+n moves the
  * focused window to workspace n and follows it, SIGRTMIN+10+n only moves it,
- * SIGRTMIN+21 and +22 toggle the split beside and below, e.g. from a taskbar;
- * the rest quit with an error */
+ * SIGRTMIN+21 and +22 toggle the split beside and below, all on the monitor
+ * under the pointer, e.g. from a taskbar; the rest quit with an error */
 static int
 onsignal(int sig, void *data)
 {
+	Monitor *m;
+
 	if (sig == SIGUSR1)
 		displayoff(NULL);
 	else if (sig == SIGUSR2)
 		quit(NULL);
 	else if (sig < SIGRTMIN)
 		wl_display_terminate(dpy);
-	else if (!locked && sig > SIGRTMIN + 20)
+	if (sig < SIGRTMIN || locked)
+		return 0;
+	if ((m = monat(cursor->x, cursor->y)) && m != selmon) { /* whose bar was clicked */
+		selmon = m;
+		focus(selclient());
+	}
+	if (sig > SIGRTMIN + 20)
 		togglesplit(&(Arg){ .i = sig - SIGRTMIN - 20 });
-	else if (!locked)
+	else
 		sendto((sig - SIGRTMIN - 1) % 10, sig - SIGRTMIN <= 10);
 	return 0;
 }

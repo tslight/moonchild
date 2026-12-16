@@ -29,22 +29,12 @@ static const int swipenatural      = 1; /* content follows fingers */
 #define ALT    WLR_MODIFIER_ALT
 #define CTRL   WLR_MODIFIER_CTRL
 #define SHIFT  WLR_MODIFIER_SHIFT
-#define SHCMD(cmd) { .v = (const char *[]){ "/bin/sh", "-c", cmd, NULL } }
+#define CMD(...)   { .v = (const char *[]){ __VA_ARGS__, NULL } }
+#define SHCMD(cmd) CMD("/bin/sh", "-c", cmd)
 #define SHOT(cmd) SHCMD("d=${XDG_PICTURES_DIR:-$HOME/img}/scrot; mkdir -p \"$d\"; " \
 	"f=\"$d/$(date +%F-%H%M%S).png\"; " cmd " \"$f\" && wl-copy -t image/png <\"$f\"")
-#define LOCKCMD "waylock -fork-on-lock -init-color 0x000000 -input-color 0x7c3aed -fail-color 0xcc0000"
-static const char *lockcmd[] = { "/bin/sh", "-c", LOCKCMD, NULL };
-/* ivory-menu: MENUCOLS and MENULINES say how much fits on the screen */
+/* ivory-menu: MENUCOLS and MENULINES say how much fits on the screen; it locks too */
 static const int menucell[] = { 9, 20 }; /* the font's character width, row height in fuzzel */
-static const char *menucmd[] = { "ivory-menu", "launcher", NULL };
-static const char *clipcmd[] = { "ivory-menu", "clipboard", NULL };
-/* $PPID is moonchild: SIGUSR2 quits it to the tty; SIGRTMIN toggles ivory's caffeine */
-static const char *powermenu[] = { "/bin/sh", "-c", "MENUQUIT=\"kill -USR2 $PPID\" exec ivory-menu power", NULL };
-#define CAFFEINE "pkill -RTMIN -x ivory"
-static const char *volup[]      = { "wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", "5%+", NULL };
-static const char *voldown[]    = { "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-", NULL };
-static const char *brightup[]   = { "brightnessctl", "-q", "set", "5%+", NULL };
-static const char *brightdown[] = { "brightnessctl", "-q", "set", "5%-", NULL };
 #define WS(KEY, N) \
 	{ MODKEY,      KEY, view, { .i = N } }, \
 	{ MODKEY|CTRL, KEY, tag,  { .i = N } }
@@ -62,7 +52,7 @@ static const char *autostart[] = {
 	/* dim at 90s, off at 3m, lock at 5m, suspend at 15m */
 	"swayidle -w timeout 90 'brightnessctl -q -s set 1%' resume 'brightnessctl -q -r' "
 		"timeout 180 'pkill -USR1 -x moonchild' "
-		"timeout 300 '" LOCKCMD "' timeout 900 'systemctl suspend' before-sleep '" LOCKCMD "'",
+		"timeout 300 'ivory-menu lock' timeout 900 'systemctl suspend' before-sleep 'ivory-menu lock'",
 	NULL,
 };
 
@@ -85,9 +75,9 @@ static const Key keys[] = {
 	{ MODKEY|CTRL,   XKB_KEY_j,                 tagstep,       { .i = +1 } }, /* the window, and follow it */
 	{ MODKEY|CTRL,   XKB_KEY_k,                 tagstep,       { .i = -1 } },
 	{ MODKEY,        XKB_KEY_Tab,               wsstep,        { .i = 0 } }, /* previous */
-	{ MODKEY,        XKB_KEY_space,             menu,          { .v = menucmd } },
-	{ MODKEY,        XKB_KEY_v,                 menu,          { .v = clipcmd } },
-	{ MODKEY|ALT|LOCKED, XKB_KEY_l,             spawn,         { .v = lockcmd } },
+	{ MODKEY,        XKB_KEY_space,             menu,          CMD("ivory-menu", "launcher") },
+	{ MODKEY,        XKB_KEY_v,                 menu,          CMD("ivory-menu", "clipboard") },
+	{ MODKEY|ALT|LOCKED, XKB_KEY_l,             spawn,         CMD("ivory-menu", "lock") },
 	{ MODKEY,        XKB_KEY_q,                 killclient,    { 0 } },
 	{ MODKEY,        XKB_KEY_f,                 togglefullscreen, { 0 } },
 	{ MODKEY,        XKB_KEY_s,                 togglesplit,   { .i = 1 } }, /* side by side */
@@ -96,7 +86,7 @@ static const Key keys[] = {
 	{ MODKEY,        XKB_KEY_Right,             resizesplit,   { .i = +50 } },
 	{ MODKEY,        XKB_KEY_Up,                resizesplit,   { .i = -50 } },
 	{ MODKEY,        XKB_KEY_Down,              resizesplit,   { .i = +50 } },
-	{ MODKEY,        XKB_KEY_c,                 spawn,         SHCMD(CAFFEINE) },
+	{ MODKEY,        XKB_KEY_c,                 spawn,         CMD("ivory-menu", "caffeine") },
 	{ MODKEY,        XKB_KEY_t,                 focusorspawn,  { .v = termcmd } },
 	{ MODKEY,        XKB_KEY_e,                 focusorspawn,  { .v = editcmd } },
 	{ MODKEY,        XKB_KEY_w,                 focusorspawn,  { .v = wwwcmd } },
@@ -107,14 +97,14 @@ static const Key keys[] = {
 	{ MODKEY|SHIFT,  XKB_KEY_3,                 spawn,         SHOT("grim") },
 	{ MODKEY|SHIFT,  XKB_KEY_4,                 spawn,         SHOT("g=$(slurp) && grim -g \"$g\"") },
 	{ 0,             XKB_KEY_Print,             spawn,         SHOT("grim") },
-	{ LOCKED, XKB_KEY_XF86AudioRaiseVolume,  spawn, { .v = volup } },
-	{ LOCKED, XKB_KEY_XF86AudioLowerVolume,  spawn, { .v = voldown } },
-	{ LOCKED, XKB_KEY_XF86AudioMute,         spawn, SHCMD("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle") },
-	{ LOCKED, XKB_KEY_XF86AudioMicMute,      spawn, SHCMD("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle") },
-	{ LOCKED, XKB_KEY_XF86MonBrightnessUp,   spawn, { .v = brightup } },
-	{ LOCKED, XKB_KEY_XF86MonBrightnessDown, spawn, { .v = brightdown } },
-	{ LOCKED, XKB_KEY_XF86KbdBrightnessUp,   spawn, SHCMD("brightnessctl -q -d '*::kbd_backlight' set 10%+") },
-	{ LOCKED, XKB_KEY_XF86KbdBrightnessDown, spawn, SHCMD("brightnessctl -q -d '*::kbd_backlight' set 10%-") },
+	{ LOCKED, XKB_KEY_XF86AudioRaiseVolume,  spawn, CMD("wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", "5%+") },
+	{ LOCKED, XKB_KEY_XF86AudioLowerVolume,  spawn, CMD("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-") },
+	{ LOCKED, XKB_KEY_XF86AudioMute,         spawn, CMD("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle") },
+	{ LOCKED, XKB_KEY_XF86AudioMicMute,      spawn, CMD("wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle") },
+	{ LOCKED, XKB_KEY_XF86MonBrightnessUp,   spawn, CMD("brightnessctl", "-q", "set", "5%+") },
+	{ LOCKED, XKB_KEY_XF86MonBrightnessDown, spawn, CMD("brightnessctl", "-q", "set", "5%-") },
+	{ LOCKED, XKB_KEY_XF86KbdBrightnessUp,   spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%+") },
+	{ LOCKED, XKB_KEY_XF86KbdBrightnessDown, spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%-") },
 	WS(XKB_KEY_1, 0), WS(XKB_KEY_2, 1), WS(XKB_KEY_3, 2), WS(XKB_KEY_4, 3),
-	{ MODKEY|CTRL,   XKB_KEY_BackSpace,         menu,          { .v = powermenu } },
+	{ MODKEY|CTRL,   XKB_KEY_BackSpace,         menu,          SHCMD("MENUQUIT=\"kill -USR2 $PPID\" exec ivory-menu power") }, /* $PPID is moonchild */
 };
