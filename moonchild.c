@@ -1201,30 +1201,40 @@ switcherrect(uint32_t col, int x, int y, int w, int h)
 	wlr_scene_node_set_position(&wlr_scene_rect_create(switcher, w, h, f)->node, x, y);
 }
 
+struct thumb { int x, y; double k; struct wlr_box g; };
+
+/* one surface of a window, e.g. firefox draws into a subsurface, clipped to its geometry */
+static void
+thumbsurface(struct wlr_surface *s, int sx, int sy, void *data)
+{
+	struct thumb *t = data;
+	struct wlr_scene_buffer *sb;
+	struct wlr_box b;
+	double fx, fy;
+
+	if (!s->buffer || s->current.width <= 0 || s->current.height <= 0
+			|| !wlr_box_intersection(&b, &t->g, &(struct wlr_box){ sx, sy, s->current.width, s->current.height }))
+		return;
+	fx = (double)s->buffer->base.width / s->current.width; /* buffer pixels per surface unit */
+	fy = (double)s->buffer->base.height / s->current.height;
+	sb = wlr_scene_buffer_create(switcher, &s->buffer->base);
+	wlr_scene_buffer_set_source_box(sb, &(struct wlr_fbox){ (b.x - sx) * fx, (b.y - sy) * fy, b.width * fx, b.height * fy });
+	wlr_scene_buffer_set_dest_size(sb, MAX(1, (int)(b.width * t->k)), MAX(1, (int)(b.height * t->k)));
+	wlr_scene_node_set_position(&sb->node, t->x + (int)((b.x - t->g.x) * t->k), t->y + (int)((b.y - t->g.y) * t->k));
+}
+
 /* a snapshot of c's window, without its shadows, fitted into w x h at x, y */
 static void
 thumbnail(Client *c, int x, int y, int w, int h)
 {
-	struct wlr_surface *s = c->xdg->base->surface;
 	struct wlr_box *g = &c->xdg->base->geometry;
-	struct wlr_scene_buffer *sb;
-	double f, k;
-	int bw, bh;
+	double k;
 
-	if (!s->buffer || s->current.width <= 0 || g->width <= 0 || g->height <= 0)
-		return;
-	bw = s->buffer->base.width;
-	bh = s->buffer->base.height;
-	f = (double)bw / s->current.width; /* buffer pixels per surface unit */
-	if (g->x * f >= bw || g->y * f >= bh) /* the geometry misses the buffer */
+	if (g->width <= 0 || g->height <= 0)
 		return;
 	k = MIN((double)w / g->width, (double)h / g->height);
-	sb = wlr_scene_buffer_create(switcher, &s->buffer->base);
-	wlr_scene_buffer_set_source_box(sb, &(struct wlr_fbox){ MAX(0, g->x * f), MAX(0, g->y * f),
-		MIN(g->width * f, bw - MAX(0, g->x * f)), MIN(g->height * f, bh - MAX(0, g->y * f)) });
-	wlr_scene_buffer_set_dest_size(sb, MAX(1, (int)(g->width * k)), MAX(1, (int)(g->height * k)));
-	wlr_scene_node_set_position(&sb->node, x + (w - (int)(g->width * k)) / 2,
-		y + (h - (int)(g->height * k)) / 2);
+	wlr_surface_for_each_surface(c->xdg->base->surface, thumbsurface, &(struct thumb){
+		x + (w - (int)(g->width * k)) / 2, y + (h - (int)(g->height * k)) / 2, k, *g });
 }
 
 static void
