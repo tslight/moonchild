@@ -81,7 +81,7 @@ code is counted, not the libraries it builds on.
 | tinywl        |    699 | wlroots' example compositor                                       |
 | wsxwm         |    859 | on swc                                                            |
 | hevel         |  1,746 | on neuswc                                                         |
-| *moonchild*   | *2,307* | moonchild.c and config.h                                         |
+| *moonchild*   | *2,291* | moonchild.c and config.h                                         |
 | velox         |  2,318 | on swc, plus a separate status bar client                         |
 | dwl           |  4,060 | dwl.c, util.c, config                                             |
 | neuwm         |  4,176 | on neuswc, including its Lua                                      |
@@ -97,7 +97,8 @@ code is counted, not the libraries it builds on.
 
 moonchild is a little over half of dwl's size. Its stripped binary is 77 KB
 against dwl's 98 KB, and it links only wlroots, wayland-server, xkbcommon,
-libinput and libm. ivory is another 1,600 lines and 85 KB.
+libinput and libm. ivory is another 1,587 lines and 85 KB, plus ivory-menu,
+the 38-line script both use for their menus.
 
 * Results: software rendering (sw)
 
@@ -154,6 +155,26 @@ other, not across tables.
 - *With 4 windows the pair use 12.6 MB in software,* 6 MB more than moonchild
   alone: ivory's own 2.4 MB, its icons for the open windows, and, most likely,
   moonchild now compositing a window it used to scan out.
+
+* Profiling
+
+moonchild was profiled with strace, perf and a few small test programs, in
+software rendering, to look for anything left to win.
+
+- *Under load, moonchild's own code doesn't show.* Compositing a tiled foot
+  flood beside ivory (4.4% of a core), 90% of the time was one copying loop in
+  pixman, 5% wlroots and 0.06% moonchild.c. On a real GPU that copying is the
+  GPU's.
+- *Startup (20 ms) is mostly the cursor theme.* wlroots loads every cursor in
+  the theme the first time one is shown: 63 cursors, 240 images, about 8 ms and
+  596 KB of heap, more than half of moonchild's. Most of the rest is the
+  dynamic linker loading the 45 or so libraries wlroots brings in (a quarter of
+  startup) and xkbcommon compiling the keymap (an eighth). Loading the theme
+  only once a pointer appears would save both on a machine without one, but a
+  laptop's touchpad appears at once, so it wouldn't help here.
+- *Memory.* Of moonchild's 7 MB in software, 3.6 MB is the frame it draws into
+  (a real GPU keeps that in its own memory), 1.1 MB is heap, more than half of
+  it the cursor theme, and the rest is shared libraries.
 
 * Findings
 
@@ -242,7 +263,7 @@ measured: niri and Hyprland can't run headless. Memory is in MB.
 
 | Compositor | Lang | Version | SLOC | Binary | Threads sw/gpu | Startup ms sw/gpu | Idle PSS MB sw/gpu | Idle RSS MB sw/gpu | Idle CPU % gpu | Idle wakeups/s sw/gpu | Fullscreen CPU % sw/gpu | Tiled CPU % sw/gpu | Flood wakeups/s sw/gpu | 4 win PSS MB sw/gpu | 4 win RSS MB sw/gpu |
 |-
-| moonchild | C | this tree | 2,307 | 77 KB | 1 / 4 | 20 / 87 | 6.7 / 22.0 | 13.5 / 51.4 | 0.00 | 0.0 / 0.0 | 0.5 / 8.5 | 0.5 / 8.6 | 125 / 190 | 6.6 / 31.3 | 13.5 / 69.0 |
+| moonchild | C | this tree | 2,291 | 77 KB | 1 / 4 | 20 / 87 | 6.7 / 22.0 | 13.5 / 51.4 | 0.00 | 0.0 / 0.0 | 0.5 / 8.5 | 0.5 / 8.6 | 125 / 190 | 6.6 / 31.3 | 13.5 / 69.0 |
 | dwl | C | main ab96b8f | 4,060 | 98 KB | 1 / 4 | 20 / 90 | 6.8 / 22.0 | 13.7 / 51.6 | 0.00 | 0.0 / 0.0 | 0.6 / 8.5 | 4.3 / 8.7 | 125 / 190 | 8.5 / 27.5 | 17.2 / 59.1 |
 | tinywl | C | wlroots 0.20.2 | 699 | 27 KB | 1 / 4 | 12 / 83 | 5.6 / 28.5 | 12.1 / 64.1 | 0.00 | 0.0 / 0.0 | 2.0 / 4.8 | 2.0 / 4.7 | 124 / 189 | 7.5 / 32.7 | 15.9 / 71.4 |
 | river | Zig | 0.5.2 + tinyrwm | 11,862 | 983 KB | 2 / 5 | 12 / 83 | 7.5 / 31.8 | 16.5 / 70.4 | 0.00 | 0.0 / 0.0 | 2.1 / 4.3 | 2.0 / 4.3 | 124 / 189 | 9.4 / 37.0 | 20.1 / 79.1 |
