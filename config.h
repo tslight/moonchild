@@ -106,5 +106,5 @@ static const Key keys[] = {
 	{ LOCKED, XKB_KEY_XF86KbdBrightnessUp,   spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%+") },
 	{ LOCKED, XKB_KEY_XF86KbdBrightnessDown, spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%-") },
 	WS(XKB_KEY_1, 0), WS(XKB_KEY_2, 1), WS(XKB_KEY_3, 2), WS(XKB_KEY_4, 3),
-	{ MODKEY|CTRL,   XKB_KEY_BackSpace,         menu,          SHCMD("MENUQUIT=\"kill -USR2 $PPID\" exec ivory-menu power") }, /* $PPID is moonchild */
+	{ MODKEY|CTRL,   XKB_KEY_BackSpace,         menu,          CMD("ivory-menu", "power") },
 };

@@ -5,10 +5,9 @@
  *   wltest act|close|fs ID    activate, close or fullscreen a toplevel by app_id
  *   wltest window ID          map a window; print each size it's given, and closed when asked to
  *   wltest layer ZONE         map a left bar with an exclusive zone of ZONE
+ *   wltest preview ID SECONDS X Y W H
+ *                             a bar asking for ID's preview at its icon there, then not
  *   wltest lock SECONDS       lock the session, wait, then unlock
- *   wltest move X Y           move a virtual pointer
- *   wltest click X Y BUTTON   click there (272 left, 273 right, 274 middle)
- *   wltest scroll X Y STEPS   scroll there, positive is down
  */
 #define _GNU_SOURCE
 #include <poll.h>
@@ -23,7 +22,6 @@
 #include "ext-workspace-v1-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
-#include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
 #define MAXN 64
@@ -50,7 +48,6 @@ static struct zwlr_layer_shell_v1 *layershell;
 static struct ext_session_lock_manager_v1 *lockmgr;
 static struct ext_workspace_manager_v1 *wsmgr;
 static struct zwlr_foreign_toplevel_manager_v1 *tlmgr;
-static struct zwlr_virtual_pointer_manager_v1 *vpmgr;
 
 static void
 die(const char *msg)
@@ -229,8 +226,6 @@ global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_
 		layershell = wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, 1);
 	else if (IS(ext_session_lock_manager_v1_interface))
 		lockmgr = wl_registry_bind(r, name, &ext_session_lock_manager_v1_interface, 1);
-	else if (IS(zwlr_virtual_pointer_manager_v1_interface))
-		vpmgr = wl_registry_bind(r, name, &zwlr_virtual_pointer_manager_v1_interface, 1);
 	else if (IS(ext_workspace_manager_v1_interface)) {
 		wsmgr = wl_registry_bind(r, name, &ext_workspace_manager_v1_interface, 1);
 		ext_workspace_manager_v1_add_listener(wsmgr, &wsml, NULL);
@@ -289,36 +284,25 @@ state(void)
 				tls[i].outputs > 0 ? " shown" : "", tls[i].fullscreen ? " fullscreen" : "");
 }
 
-static void
-pointer(int argc, char *argv[])
+/* a left bar w wide, black, reserving its width when zone */
+static struct wl_surface *
+layer(int w, int zone)
 {
-	struct zwlr_virtual_pointer_v1 *vp;
-	uint32_t x, y, t = 1;
+	struct wl_surface *s;
+	struct zwlr_layer_surface_v1 *ls;
 
-	if (!vpmgr || !seat || argc < 4)
-		die("no virtual pointer");
-	vp = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vpmgr, seat);
-	x = atoi(argv[2]);
-	y = atoi(argv[3]);
-	zwlr_virtual_pointer_v1_motion_absolute(vp, t++, x, y, 1280, 720);
-	zwlr_virtual_pointer_v1_frame(vp);
-	wl_display_roundtrip(dpy);
-	if (!strcmp(argv[1], "click") && argc > 4) {
-		usleep(50000);
-		zwlr_virtual_pointer_v1_button(vp, t++, atoi(argv[4]), WL_POINTER_BUTTON_STATE_PRESSED);
-		zwlr_virtual_pointer_v1_frame(vp);
-		zwlr_virtual_pointer_v1_button(vp, t++, atoi(argv[4]), WL_POINTER_BUTTON_STATE_RELEASED);
-		zwlr_virtual_pointer_v1_frame(vp);
-	} else if (!strcmp(argv[1], "scroll") && argc > 4) {
-		usleep(50000);
-		zwlr_virtual_pointer_v1_axis_source(vp, WL_POINTER_AXIS_SOURCE_WHEEL);
-		zwlr_virtual_pointer_v1_axis_discrete(vp, t++, WL_POINTER_AXIS_VERTICAL_SCROLL,
-			wl_fixed_from_int(15 * atoi(argv[4])), atoi(argv[4]));
-		zwlr_virtual_pointer_v1_frame(vp);
-	}
-	wl_display_roundtrip(dpy);
-	zwlr_virtual_pointer_v1_destroy(vp);
-	wl_display_roundtrip(dpy);
+	if (!layershell)
+		die("no layer shell");
+	s = wl_compositor_create_surface(comp);
+	ls = zwlr_layer_shell_v1_get_layer_surface(layershell, s, NULL,
+		ZWLR_LAYER_SHELL_V1_LAYER_TOP, "wltest");
+	zwlr_layer_surface_v1_add_listener(ls, &lsl, s);
+	zwlr_layer_surface_v1_set_anchor(ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+		| ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+	zwlr_layer_surface_v1_set_size(ls, w, 0);
+	zwlr_layer_surface_v1_set_exclusive_zone(ls, zone ? w : 0);
+	wl_surface_commit(s);
+	return s;
 }
 
 int
@@ -327,13 +311,12 @@ main(int argc, char *argv[])
 	struct wl_surface *s;
 	struct xdg_surface *xs;
 	struct xdg_toplevel *t;
-	struct zwlr_layer_surface_v1 *ls;
 	struct ext_session_lock_v1 *lk;
 	struct ext_session_lock_surface_v1 *lss;
 	int i;
 
 	if (argc < 2)
-		die("usage: wltest state|ws|act|close|fs|window|layer|lock|move|click|scroll ...");
+		die("usage: wltest state|ws|act|close|fs|window|layer|preview|lock ...");
 	if (!(dpy = wl_display_connect(NULL)))
 		die("cannot connect");
 	wl_registry_add_listener(wl_display_get_registry(dpy), &regl, NULL);
@@ -377,19 +360,18 @@ main(int argc, char *argv[])
 		if (!running)
 			puts("closed");
 	} else if (!strcmp(argv[1], "layer") && argc > 2) {
-		if (!layershell)
-			die("no layer shell");
-		s = wl_compositor_create_surface(comp);
-		ls = zwlr_layer_shell_v1_get_layer_surface(layershell, s, NULL,
-			ZWLR_LAYER_SHELL_V1_LAYER_TOP, "wltest");
-		zwlr_layer_surface_v1_add_listener(ls, &lsl, s);
-		zwlr_layer_surface_v1_set_anchor(ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
-			| ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
-		zwlr_layer_surface_v1_set_size(ls, atoi(argv[2]), 0);
-		zwlr_layer_surface_v1_set_exclusive_zone(ls, atoi(argv[2]));
-		wl_surface_commit(s);
+		layer(atoi(argv[2]), 1);
 		while (running && wl_display_dispatch(dpy) >= 0)
 			;
+	} else if (!strcmp(argv[1], "preview") && argc > 7) { /* hovering an icon at x y, w x h */
+		s = layer(48, 0);
+		wl_display_roundtrip(dpy);
+		wl_display_roundtrip(dpy);
+		zwlr_foreign_toplevel_handle_v1_set_rectangle(findtl(argv[2])->h, s,
+			atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]));
+		pump(atoi(argv[3]) * 1000);
+		zwlr_foreign_toplevel_handle_v1_set_rectangle(findtl(argv[2])->h, s, 0, 0, 0, 0);
+		pump(atoi(argv[3]) * 1000);
 	} else if (!strcmp(argv[1], "lock") && argc > 2) {
 		if (!lockmgr)
 			die("no session lock");
@@ -408,8 +390,6 @@ main(int argc, char *argv[])
 		ext_session_lock_v1_unlock_and_destroy(lk);
 		wl_display_roundtrip(dpy);
 		puts("unlocked");
-	} else if (!strcmp(argv[1], "move") || !strcmp(argv[1], "click") || !strcmp(argv[1], "scroll")) {
-		pointer(argc, argv);
 	} else {
 		die("unknown command");
 	}

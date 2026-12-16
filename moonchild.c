@@ -95,9 +95,9 @@ struct Client {
 	Client *parent; /* set for a dialog: floats over its parent */
 	int ws;         /* likewise */
 	struct wlr_foreign_toplevel_handle_v1 *ftl; /* for taskbars, while mapped */
-	struct wl_listener map, unmap, commit, destroy, fullscreen_req,
+	struct wl_listener map, unmap, commit, ack, destroy, fullscreen_req,
 		maximize_req, appid, title, deco_mode, deco_destroy,
-		ftl_activate, ftl_close, ftl_fullscreen;
+		ftl_activate, ftl_close, ftl_fullscreen, ftl_rect;
 };
 
 typedef struct {
@@ -162,7 +162,6 @@ struct Monitor {
 /* variables */
 static struct wl_display *dpy;
 static struct wl_event_loop *loop;
-static struct wl_event_source *framesidle; /* hiddenframes, after configures */
 static struct wl_event_source *drawsrc;
 static struct wlr_scene_rect *border; /* around the focused half of a split */
 static Monitor *resizing;   /* whose split divider is being dragged */
@@ -170,7 +169,7 @@ static Client *warped;      /* focused when the pointer was last brought along *
 static double edgex, edgey; /* pointer pushed past the layout's edges */
 static uint32_t edgetime;   /* when it last moved */
 static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
-static struct wl_event_source *srcs[LENGTH(sigs) + 2 * NWS + 2]; /* removed at exit */
+static struct wl_event_source *srcs[LENGTH(sigs) + 2 * NWS + 4]; /* removed at exit */
 _Static_assert(NWS <= 10, "the signals number workspaces up to 10");
 static struct wlr_backend *backend;
 static struct wlr_session *session;
@@ -207,6 +206,8 @@ static struct xkb_keymap *keymap; /* shared: the seat resends it whenever the po
 static int swiping;             /* 0 not ours, 1 ours, 2 ours but it woke the displays */
 static uint32_t swallowed;      /* buttons whose release is dropped, by code & 31 */
 static int cycling, cycleidx; /* window switcher */
+static Client *previewc;      /* a taskbar's hovered window, shown beside previewr */
+static struct wlr_box previewr;
 static int cyclemode;         /* 1 this workspace, 2 cycleid's windows, 3 all */
 static char cycleid[128];
 static int asleep;              /* displays off */
@@ -380,33 +381,23 @@ framedone(struct wlr_surface *s, int sx, int sy, void *data)
 	wlr_surface_send_frame_done(s, data);
 }
 
-/* hidden windows get no frames: one after their configures lets them draw it, for the switcher */
+/* hidden windows get no frames: one once they take a configure lets them draw it, for the switcher */
 static void
-hiddenframes(void *data)
+acknotify(struct wl_listener *l, void *data)
 {
+	Client *c = wl_container_of(l, c, ack);
 	struct timespec now;
-	Client *c;
 
-	framesidle = NULL;
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	wl_list_for_each(c, &clients, link)
-		if (!c->scene->node.enabled && c->xdg->base->surface->mapped /* and not yet resized */
-				&& (c->xdg->current.width != c->xdg->scheduled.width
-				|| c->xdg->current.height != c->xdg->scheduled.height))
-			wlr_surface_for_each_surface(c->xdg->base->surface, framedone, &now);
+	if (!c->scene->node.enabled && c->xdg->base->surface->mapped)
+		wlr_surface_for_each_surface(c->xdg->base->surface, framedone, &now);
 }
 
 static void
 setsize(Client *c, struct wlr_box *b)
 {
-	if (c->xdg->scheduled.width == b->width && c->xdg->scheduled.height == b->height)
-		return;
-	wlr_xdg_toplevel_set_size(c->xdg, b->width, b->height); /* the configure waits for idle */
-	if (!c->scene->node.enabled && c->xdg->base->surface->mapped) {
-		if (framesidle) /* so it runs after them all */
-			wl_event_source_remove(framesidle);
-		framesidle = wl_event_loop_add_idle(loop, hiddenframes, NULL);
-	}
+	if (c->xdg->scheduled.width != b->width || c->xdg->scheduled.height != b->height)
+		wlr_xdg_toplevel_set_size(c->xdg, b->width, b->height);
 }
 
 /* a dialog's size: capped to max, freed again when it shrinks by itself */
@@ -458,6 +449,7 @@ ftlshow(Client *c, struct wlr_output *o)
 }
 
 static void drawswitcher(void);
+static void ftlreannounce(struct wl_list *from);
 static void checkidle(void);
 static void motionnotify(uint32_t time);
 
@@ -616,6 +608,8 @@ static void
 orphan(Client *c, Client *np)
 {
 	Client *d, *tmp;
+	int moved = 0;
+
 	wl_list_for_each_safe(d, tmp, &dialogs, link) {
 		if (d->parent != c)
 			continue;
@@ -629,7 +623,10 @@ orphan(Client *c, Client *np)
 		d->mon = c->mon;
 		d->ws = c->ws;
 		tile(d);
+		moved = 1;
 	}
+	if (moved)
+		ftlreannounce(c->link.next);
 }
 
 static void
@@ -656,6 +653,29 @@ ftlfullscreen(struct wl_listener *l, void *data)
 		setfullscreen(c, ev->fullscreen);
 }
 
+/* a taskbar's icon for c, under the pointer: preview c beside it, till the pointer
+ * leaves it or the rectangle is emptied */
+static void
+ftlrect(struct wl_listener *l, void *data)
+{
+	Client *c = wl_container_of(l, c, ftl_rect);
+	struct wlr_foreign_toplevel_handle_v1_set_rectangle_event *ev = data;
+	struct wlr_layer_surface_v1 *ls = wlr_layer_surface_v1_try_from_wlr_surface(ev->surface);
+	struct wlr_box b = { 0 };
+	int x, y;
+
+	if (ls && ls->data && ls->surface->mapped
+			&& wlr_scene_node_coords(&((LayerSurface *)ls->data)->scene->tree->node, &x, &y))
+		b = (struct wlr_box){ x + ev->x, y + ev->y, ev->width, ev->height };
+	if (wlr_box_contains_point(&b, cursor->x, cursor->y)) { /* other taskbars set every icon's */
+		previewc = c;
+		previewr = b;
+	} else if (previewc == c) {
+		previewc = NULL;
+	}
+	redraw();
+}
+
 static void
 ftlcreate(Client *c)
 {
@@ -667,6 +687,7 @@ ftlcreate(Client *c)
 	LISTEN(&c->ftl->events.request_activate, &c->ftl_activate, ftlactivate);
 	LISTEN(&c->ftl->events.request_close, &c->ftl_close, ftlclose);
 	LISTEN(&c->ftl->events.request_fullscreen, &c->ftl_fullscreen, ftlfullscreen);
+	LISTEN(&c->ftl->events.set_rectangle, &c->ftl_rect, ftlrect);
 }
 
 static void
@@ -677,8 +698,30 @@ ftldestroy(Client *c)
 	wl_list_remove(&c->ftl_activate.link);
 	wl_list_remove(&c->ftl_close.link);
 	wl_list_remove(&c->ftl_fullscreen.link);
+	wl_list_remove(&c->ftl_rect.link);
 	wlr_foreign_toplevel_handle_v1_destroy(c->ftl);
+	if (previewc == c)
+		previewc = NULL;
 	c->ftl = NULL;
+}
+
+/* taskbars list windows in the order they were announced: so theirs is the
+ * strip's, announce the windows from this one on again */
+static void
+ftlreannounce(struct wl_list *from)
+{
+	Client *c;
+
+	for (; from != &clients; from = from->next) {
+		c = wl_container_of(from, c, link);
+		ftldestroy(c);
+		ftlcreate(c);
+		wlr_foreign_toplevel_handle_v1_set_activated(c->ftl, c == activec);
+		ftlshow(c, c->mon && c->ws == c->mon->ws ? c->mon->output : NULL);
+	}
+	wl_list_for_each(c, &dialogs, link) /* their parents' went */
+		if (c->ftl && c->parent)
+			wlr_foreign_toplevel_handle_v1_set_parent(c->ftl, c->parent->ftl);
 }
 
 static void
@@ -702,13 +745,10 @@ mapnotify(struct wl_listener *l, void *data)
 	}
 	if (c->xdg->parent)
 		tile(c);
-	ftlcreate(c);
 	c->mon = selmon;
 	c->ws = selmon ? selmon->ws : 0;
-	if (s)
-		wl_list_insert(&s->link, &c->link);
-	else
-		wl_list_insert(clients.prev, &c->link);
+	wl_list_insert(s ? &s->link : clients.prev, &c->link);
+	ftlreannounce(&c->link); /* its taskbar entry too */
 	wl_list_insert(fstack.prev, &c->flink);
 	if (c->mon)
 		focus(c);
@@ -834,6 +874,7 @@ destroynotify(struct wl_listener *l, void *data)
 	wl_list_remove(&c->map.link);
 	wl_list_remove(&c->unmap.link);
 	wl_list_remove(&c->commit.link);
+	wl_list_remove(&c->ack.link);
 	wl_list_remove(&c->destroy.link);
 	wl_list_remove(&c->fullscreen_req.link);
 	wl_list_remove(&c->maximize_req.link);
@@ -864,6 +905,7 @@ createtoplevel(struct wl_listener *l, void *data)
 	LISTEN(&t->base->surface->events.map, &c->map, mapnotify);
 	LISTEN(&t->base->surface->events.unmap, &c->unmap, unmapnotify);
 	LISTEN(&t->base->surface->events.commit, &c->commit, commitnotify);
+	LISTEN(&t->base->events.ack_configure, &c->ack, acknotify);
 	LISTEN(&t->events.destroy, &c->destroy, destroynotify);
 	LISTEN(&t->events.request_fullscreen, &c->fullscreen_req, fullscreennotify);
 	LISTEN(&t->events.request_maximize, &c->maximize_req, maximizenotify);
@@ -1271,30 +1313,44 @@ thumbnail(Client *c, int x, int y, int w, int h)
 		x + (w - (int)(g->width * k)) / 2, y + (h - (int)(g->height * k)) / 2, k, *g });
 }
 
+/* the switcher, or else a taskbar's preview */
 static void
 drawswitcher(void)
 {
-	Monitor *m = selmon;
-	int n, cols, rows, tw, th, first, w, h, x0, y0, x, y, i, pad = switcherpad;
+	Monitor *m = cycling ? selmon : previewc ? monat(previewr.x, previewr.y) : NULL;
+	int n = 0, cols = 0, rows = 0, first = 0, tw, th, w, h, x0, y0, x, y, i, pad = switcherpad;
+	struct wlr_box *g;
 	Client *c;
 
-	if (!cycling && wl_list_empty(&switcher->children))
+	if (!m && wl_list_empty(&switcher->children))
 		return;
 	wlr_scene_node_destroy(&switcher->node);
 	switcher = wlr_scene_tree_create(layers[LyrSwitcher]);
-	if (!cycling || !m || !(n = ncandidates()))
+	if (!m || (cycling && !(n = ncandidates())))
 		return;
 	tw = MIN(thumbwidth, m->w.width - 4 * pad);
-	th = tw * m->m.height / MAX(1, m->m.width);
-	cols = MAX(1, MIN(n, (m->w.width - 3 * pad) / (tw + pad)));
-	rows = MAX(1, MIN((n + cols - 1) / cols, (m->w.height - 3 * pad) / (th + pad)));
-	first = cycleidx / cols < rows ? 0 : (cycleidx / cols - rows + 1) * cols;
-	w = MIN(n, cols) * (tw + pad) + pad;
-	h = rows * (th + pad) + pad;
-	x0 = m->w.x + (m->w.width - w) / 2;
-	y0 = m->w.y + (m->w.height - h) / 2;
+	if (!cycling) { /* beside the icon, as tall as the window's shape makes it */
+		g = &previewc->xdg->base->geometry;
+		th = MIN(tw * g->height / MAX(1, g->width), m->w.height - 4 * pad);
+		w = tw + 2 * pad;
+		h = th + 2 * pad;
+		x0 = MIN(previewr.x + previewr.width + borderpx, m->m.x + m->m.width - w - borderpx);
+		y0 = MAX(m->w.y + borderpx, MIN(previewr.y + (previewr.height - h) / 2,
+			m->w.y + m->w.height - h - borderpx));
+	} else {
+		th = tw * m->m.height / MAX(1, m->m.width);
+		cols = MAX(1, MIN(n, (m->w.width - 3 * pad) / (tw + pad)));
+		rows = MAX(1, MIN((n + cols - 1) / cols, (m->w.height - 3 * pad) / (th + pad)));
+		first = cycleidx / cols < rows ? 0 : (cycleidx / cols - rows + 1) * cols;
+		w = MIN(n, cols) * (tw + pad) + pad;
+		h = rows * (th + pad) + pad;
+		x0 = m->w.x + (m->w.width - w) / 2;
+		y0 = m->w.y + (m->w.height - h) / 2;
+	}
 	switcherrect(selbg, x0 - borderpx, y0 - borderpx, w + 2 * borderpx, h + 2 * borderpx);
 	switcherrect(switcherbg, x0, y0, w, h);
+	if (!cycling)
+		thumbnail(previewc, x0 + pad, y0 + pad, tw, th);
 	for (i = first; i < first + cols * rows && (c = candidate(i)); i++) {
 		x = x0 + pad + (i - first) % cols * (tw + pad);
 		y = y0 + pad + (i - first) / cols * (th + pad);
@@ -1533,6 +1589,7 @@ movestep(const Arg *arg)
 		return;
 	wl_list_remove(&c->link);
 	wl_list_insert(arg->i > 0 ? &n->link : n->link.prev, &c->link);
+	ftlreannounce(arg->i > 0 ? &n->link : &c->link);
 	arrange(selmon);
 }
 
@@ -1601,8 +1658,9 @@ launch(const Arg *arg)
 /* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them);
  * SIGUSR2 quits as quit does, e.g. from the power menu; SIGRTMIN+n moves the
  * focused window to workspace n and follows it, SIGRTMIN+10+n only moves it,
- * SIGRTMIN+21 and +22 toggle the split beside and below, all on the monitor
- * under the pointer, e.g. from a taskbar; the rest quit with an error */
+ * SIGRTMIN+21 and +22 toggle the split beside and below, +23 and +24 move the
+ * focused window a place earlier and later, all on the monitor under the
+ * pointer, e.g. from a taskbar; the rest quit with an error */
 static int
 onsignal(int sig, void *data)
 {
@@ -1620,7 +1678,9 @@ onsignal(int sig, void *data)
 		selmon = m;
 		focus(selclient());
 	}
-	if (sig > SIGRTMIN + 20)
+	if (sig > SIGRTMIN + 22)
+		movestep(&(Arg){ .i = sig == SIGRTMIN + 23 ? -1 : +1 });
+	else if (sig > SIGRTMIN + 20)
 		togglesplit(&(Arg){ .i = sig - SIGRTMIN - 20 });
 	else
 		sendto((sig - SIGRTMIN - 1) % 10, sig - SIGRTMIN <= 10);
@@ -1881,6 +1941,10 @@ motionnotify(uint32_t time)
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		time = now.tv_sec * 1000 + now.tv_nsec / 1000000;
+	}
+	if (previewc && !wlr_box_contains_point(&previewr, cursor->x, cursor->y)) {
+		previewc = NULL;
+		redraw();
 	}
 	if (seat->drag)
 		wlr_scene_node_set_position(&layers[LyrDrag]->node, (int)cursor->x, (int)cursor->y);

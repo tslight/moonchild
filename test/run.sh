@@ -29,16 +29,26 @@ alive() { kill -0 "$1" 2>/dev/null; }
 dead() { ! alive "$1"; }
 
 WP=$(pkg-config --variable=pkgdatadir wayland-protocols)
-xc() { exec env -i PATH="$PATH" XDG_RUNTIME_DIR="$t/run" WAYLAND_DISPLAY="$sock" "$t/wltest" "$@"; }
-c() { (xc "$@"); }
+xrun() { exec env -i PATH="$PATH" XDG_RUNTIME_DIR="$t/run" WAYLAND_DISPLAY="$sock" "$@"; }
+c() { (xrun "$t/wltest" "$@"); }
 # in the background; $bgpid is the client itself, as the subshell execs it
-cbg() { xc "$@" & bgpid=$!; pids="$pids $bgpid"; }
+cbg() { xrun "$t/wltest" "$@" & bgpid=$!; pids="$pids $bgpid"; }
 has() { c state | grep -qx "$1"; }
 hasnt() { ! has "$1"; }
 talks() { c state > /dev/null; }
 offscreen() { c state | grep -q "^top $1" && ! c state | grep -q "^top $1.* shown"; }
 lastline() { tail -n 1 "$1" | grep -qx "$2"; }
+# the order taskbars list windows w to z in
+order() { [ "$(c state | sed -n 's/^top \([w-z]\).*/\1/p' | tr -d '\n')" = "$1" ]; }
 lines() { [ "$(c state | grep -c "$1")" -eq "$2" ]; }
+# how many pixels of colour $2 (grim's bytes) are in the box $1 (x,y wxh) on screen
+pixels() {
+	(xrun grim -t ppm -g "$1" -) 2>/dev/null | tail -c "$(($(echo "$1" | sed 's/.* \([0-9]*\)x\([0-9]*\)/\1 * \2/') * 3))" |
+		od -An -v -tx1 -w3 | grep -c "$2"
+}
+some() { [ "$(pixels "$1" "$2")" -gt 100 ]; }
+none() { [ "$(pixels "$1" "$2")" -eq 0 ]; }
+purple=$(sed -n 's/.*selbg *= *0x\(..\)\(..\)\(..\).*/\1 \2 \3/p' "$src/config.h")
 
 echo "# building in $t"
 mkdir -p "$t/build/protocols" "$t/run" && chmod 700 "$t/run"
@@ -58,8 +68,7 @@ mkdir -p "$t/wl"
 for x in "$WP/stable/xdg-shell/xdg-shell.xml" "$WP/staging/ext-workspace/ext-workspace-v1.xml" \
 		"$WP/staging/ext-session-lock/ext-session-lock-v1.xml" \
 		"$src/protocols/wlr-layer-shell-unstable-v1.xml" \
-		"$src/test/wlr-foreign-toplevel-management-unstable-v1.xml" \
-		"$src/test/wlr-virtual-pointer-unstable-v1.xml"; do
+		"$src/test/wlr-foreign-toplevel-management-unstable-v1.xml"; do
 	n=$(basename "$x" .xml)
 	wayland-scanner client-header "$x" "$t/wl/$n-client-protocol.h"
 	wayland-scanner private-code "$x" "$t/wl/$n-protocol.c"
@@ -118,6 +127,34 @@ cbg layer 48; bar=$bgpid
 check "an exclusive zone shrinks the windows" soon lastline "$t/a" "size 1232 720"
 kill "$bar"
 check "and its going gives the space back" soon lastline "$t/a" "size 1280 720"
+
+# the pointer's somewhere on screen: a whole screen's rectangle is under it, the preview at the right
+check "no preview before a taskbar asks" none "1000,270 280x180" "$purple"
+cbg preview b 2 0 0 1280 720; pv=$bgpid
+check "a taskbar's hovered window, hidden, is previewed beside its icon" soon some "1000,270 280x180" "$purple"
+check "an empty rectangle hides it" soon none "1000,270 280x180" "$purple"
+check "while the taskbar is still there" alive "$pv"
+cbg preview b 2 0 0 1 1; pv=$bgpid
+sleep 1
+check "but not for a rectangle away from the pointer, as other taskbars set for every icon" \
+	none "0,0 1280x720" "$purple"
+
+c ws 4 > /dev/null
+wins=
+for w in x y z; do cbg window $w > /dev/null; wins="$wins $bgpid"; soon has "top $w active shown"; done
+c act x > /dev/null
+cbg window w > /dev/null; wins="$wins $bgpid"
+soon has "top w active shown"
+check "a new window opens after the focused one, in taskbars too" soon order xwyz
+env kill -s RTMIN+24 "$mc"
+check "SIGRTMIN+24 moves the focused window a place later, in taskbars too" soon order xywz
+env kill -s RTMIN+23 "$mc"
+env kill -s RTMIN+23 "$mc"
+check "SIGRTMIN+23 a place earlier" soon order wxyz
+check "still focused" has "top w active shown"
+for w in $wins; do kill "$w"; done
+c ws 1 > /dev/null
+soon has "top a active shown"
 
 c fs a > /dev/null
 check "a taskbar can make a window fullscreen" soon has "top a active shown fullscreen"
