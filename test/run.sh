@@ -34,7 +34,7 @@ c() { (xc "$@"); }
 # in the background; $bgpid is the client itself, as the subshell execs it
 cbg() { xc "$@" & bgpid=$!; pids="$pids $bgpid"; }
 has() { c state | grep -qx "$1"; }
-hasnt() { ! c state | grep -qx "$1"; }
+hasnt() { ! has "$1"; }
 talks() { c state > /dev/null; }
 offscreen() { c state | grep -q "^top $1" && ! c state | grep -q "^top $1.* shown"; }
 lastline() { tail -n 1 "$1" | grep -qx "$2"; }
@@ -76,7 +76,7 @@ env -i PATH="$PATH" HOME="$t" XDG_RUNTIME_DIR="$t/run" WLR_BACKENDS=headless WLR
 	"$t/build/moonchild" > "$t/log" 2>&1 &
 mc=$!
 pids="$pids $mc"
-soon ls "$t/run/wayland-0" > /dev/null 2>&1
+soon test -S "$t/run/wayland-0"
 sock=wayland-0
 
 check "starts and takes clients" soon talks
@@ -96,6 +96,14 @@ env kill -s RTMIN+22 "$mc"
 check "SIGRTMIN+22 one above the other" soon lastline "$t/a" "size 1276 356"
 env kill -s RTMIN+22 "$mc"
 check "and again unsplits them" soon lastline "$t/a" "size 1280 720"
+cbg window h > "$t/h"; wh=$bgpid
+soon has "top h active shown"
+env kill -s RTMIN+21 "$mc"
+check "a hidden window takes a half's size too, for the switcher" soon lastline "$t/a" "size 636 716"
+env kill -s RTMIN+21 "$mc"
+check "and the whole again when unsplit" soon lastline "$t/a" "size 1280 720"
+kill "$wh"
+soon hasnt "top h"
 
 c act a > /dev/null
 check "a taskbar can activate a window" soon has "top a active shown"

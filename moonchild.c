@@ -162,6 +162,7 @@ struct Monitor {
 /* variables */
 static struct wl_display *dpy;
 static struct wl_event_loop *loop;
+static struct wl_event_source *framesidle; /* hiddenframes, after configures */
 static struct wl_event_source *drawsrc;
 static struct wlr_scene_rect *border; /* around the focused half of a split */
 static Monitor *resizing;   /* whose split divider is being dragged */
@@ -352,6 +353,7 @@ clientbox(Client *c)
 		b.width - 2 * borderpx, b.height - 2 * borderpx };
 }
 
+/* each of these sends a configure, so only call them on a change */
 static void
 tile(Client *c)
 {
@@ -372,12 +374,39 @@ floating(Client *c)
 	wlr_xdg_toplevel_set_size(c->xdg, 0, 0);
 }
 
-/* each of these sends a configure, so only call them on a change */
+static void
+framedone(struct wlr_surface *s, int sx, int sy, void *data)
+{
+	wlr_surface_send_frame_done(s, data);
+}
+
+/* hidden windows get no frames: one after their configures lets them draw it, for the switcher */
+static void
+hiddenframes(void *data)
+{
+	struct timespec now;
+	Client *c;
+
+	framesidle = NULL;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	wl_list_for_each(c, &clients, link)
+		if (!c->scene->node.enabled && c->xdg->base->surface->mapped /* and not yet resized */
+				&& (c->xdg->current.width != c->xdg->scheduled.width
+				|| c->xdg->current.height != c->xdg->scheduled.height))
+			wlr_surface_for_each_surface(c->xdg->base->surface, framedone, &now);
+}
+
 static void
 setsize(Client *c, struct wlr_box *b)
 {
-	if (c->xdg->scheduled.width != b->width || c->xdg->scheduled.height != b->height)
-		wlr_xdg_toplevel_set_size(c->xdg, b->width, b->height);
+	if (c->xdg->scheduled.width == b->width && c->xdg->scheduled.height == b->height)
+		return;
+	wlr_xdg_toplevel_set_size(c->xdg, b->width, b->height); /* the configure waits for idle */
+	if (!c->scene->node.enabled && c->xdg->base->surface->mapped) {
+		if (framesidle) /* so it runs after them all */
+			wl_event_source_remove(framesidle);
+		framesidle = wl_event_loop_add_idle(loop, hiddenframes, NULL);
+	}
 }
 
 /* a dialog's size: capped to max, freed again when it shrinks by itself */
@@ -1211,8 +1240,7 @@ thumbsurface(struct wlr_surface *s, int sx, int sy, void *data)
 	struct wlr_box b;
 	int bw = st->buffer_width, bh = st->buffer_height;
 
-	if (!s->buffer || st->width <= 0 || st->height <= 0
-			|| !wlr_box_intersection(&b, &t->g, &(struct wlr_box){ sx, sy, st->width, st->height }))
+	if (!s->buffer || !wlr_box_intersection(&b, &t->g, &(struct wlr_box){ sx, sy, st->width, st->height }))
 		return;
 	wlr_surface_get_buffer_source_box(s, &src);
 	wlr_fbox_transform(&src, &src, st->transform, bw, bh);
@@ -1623,10 +1651,19 @@ togglefullscreen(const Arg *arg)
 static void
 togglesplit(const Arg *arg)
 {
+	Client *c;
+	struct wlr_box b;
+
 	if (!selmon)
 		return;
 	selmon->split[selmon->ws] = selmon->split[selmon->ws] == arg->i ? 0 : arg->i;
 	arrange(selmon);
+	if (!(c = selclient()) || !half(c)) /* unsplit, arrange sized all of them */
+		return;
+	b = clientbox(c); /* the rest take a half's size too, so the switcher shows them so */
+	wl_list_for_each(c, &clients, link)
+		if (c->mon == selmon && c->ws == selmon->ws && !visible(c))
+			setsize(c, &b);
 }
 
 static void
