@@ -169,7 +169,7 @@ static Client *warped;      /* focused when the pointer was last brought along *
 static double edgex, edgey; /* pointer pushed past the layout's edges */
 static uint32_t edgetime;   /* when it last moved */
 static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
-static struct wl_event_source *srcs[LENGTH(sigs)]; /* removed at exit */
+static struct wl_event_source *srcs[LENGTH(sigs) + 2 * NWS + 2]; /* removed at exit */
 static struct wlr_backend *backend;
 static struct wlr_session *session;
 static struct wlr_renderer *drw;
@@ -1284,9 +1284,9 @@ cycleend(int commit)
 	focus(c ? c : selclient());
 }
 
-/* move the focused window to workspace ws and go there too */
+/* move the focused window to workspace ws, and go there too if follow */
 static void
-sendto(int ws)
+sendto(int ws, int follow)
 {
 	Client *c = selclient();
 
@@ -1295,7 +1295,10 @@ sendto(int ws)
 	selmon->cur[c->ws] = neighbour(c);
 	c->ws = ws;
 	selmon->cur[ws] = c;
-	view(&(Arg){ .i = ws });
+	if (follow)
+		view(&(Arg){ .i = ws });
+	else
+		focus(selmon->cur[selmon->ws]);
 }
 
 /* taskbars activate workspaces */
@@ -1562,7 +1565,10 @@ launch(const Arg *arg)
 }
 
 /* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them);
- * SIGUSR2 quits as quit does, e.g. from the power menu; the rest quit with an error */
+ * SIGUSR2 quits as quit does, e.g. from the power menu; SIGRTMIN+n moves the
+ * focused window to workspace n and follows it, SIGRTMIN+10+n only moves it,
+ * SIGRTMIN+21 and +22 toggle the split beside and below, e.g. from a taskbar;
+ * the rest quit with an error */
 static int
 onsignal(int sig, void *data)
 {
@@ -1570,22 +1576,26 @@ onsignal(int sig, void *data)
 		displayoff(NULL);
 	else if (sig == SIGUSR2)
 		quit(NULL);
-	else
+	else if (sig < SIGRTMIN)
 		wl_display_terminate(dpy);
+	else if (!locked && sig > SIGRTMIN + 20)
+		togglesplit(&(Arg){ .i = sig - SIGRTMIN - 20 });
+	else if (!locked)
+		sendto((sig - SIGRTMIN - 1) % 10, sig - SIGRTMIN <= 10);
 	return 0;
 }
 
 static void
 tag(const Arg *arg)
 {
-	sendto(arg->i);
+	sendto(arg->i, 1);
 }
 
 static void
 tagstep(const Arg *arg)
 {
 	if (selmon) /* wraps, as wsstep */
-		sendto((selmon->ws + arg->i + NWS) % NWS);
+		sendto((selmon->ws + arg->i + NWS) % NWS, 1);
 }
 
 static void
@@ -2310,13 +2320,14 @@ setup(void)
 	struct wlr_xdg_shell *xdg_shell;
 	struct xkb_context *ctx;
 	float col[4];
-	int i;
+	int i, j;
 
 	if (!(dpy = wl_display_create()))
 		die("cannot create display");
 	loop = wl_display_get_event_loop(dpy);
-	for (i = 0; i < (int)LENGTH(sigs); i++)
-		if (!(srcs[i] = wl_event_loop_add_signal(loop, sigs[i], onsignal, NULL)))
+	for (i = 0, j = -(int)LENGTH(sigs); i < (int)LENGTH(srcs); i++, j++)
+		if (!(srcs[i] = wl_event_loop_add_signal(loop, j < 0 ? sigs[i] : j >= 2 * NWS ? SIGRTMIN + 21 + j - 2 * NWS
+				: SIGRTMIN + 1 + j % NWS + j / NWS * 10, onsignal, NULL)))
 			die("cannot handle signals");
 	if (!(backend = wlr_backend_autocreate(loop, &session)))
 		die("cannot create backend");

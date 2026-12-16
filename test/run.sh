@@ -89,6 +89,13 @@ check "it fills the output" soon lastline "$t/a" "size 1280 720"
 cbg window b > "$t/b"; wb=$bgpid
 check "a second window takes focus" soon has "top b active shown"
 check "the first loses it" has "top a shown"
+env kill -s RTMIN+21 "$mc"
+check "SIGRTMIN+21 splits them side by side" soon lastline "$t/a" "size 636 716"
+check "both halves" soon lastline "$t/b" "size 636 716"
+env kill -s RTMIN+22 "$mc"
+check "SIGRTMIN+22 one above the other" soon lastline "$t/a" "size 1276 356"
+env kill -s RTMIN+22 "$mc"
+check "and again unsplits them" soon lastline "$t/a" "size 1280 720"
 
 c act a > /dev/null
 check "a taskbar can activate a window" soon has "top a active shown"
@@ -112,6 +119,15 @@ check "a taskbar can close a window" soon grep -qx closed "$t/b"
 check "and the client goes" soon dead "$wb"
 check "its entry goes" soon hasnt "top b shown"
 
+env kill -s RTMIN+13 "$mc"
+check "SIGRTMIN+13 moves the window to workspace 3" soon offscreen a
+check "without following it" has "ws 1 active"
+c ws 3 > /dev/null
+soon has "top a active shown fullscreen"
+env kill -s RTMIN+1 "$mc"
+check "SIGRTMIN+1 moves it back to 1 and follows it" soon has "ws 1 active"
+check "still active" soon has "top a active shown fullscreen"
+
 cbg lock 3 > "$t/lock"
 check "a locker can lock" soon grep -qx locked "$t/lock"
 kill -USR2 "$mc"
@@ -119,7 +135,9 @@ sleep 0.5
 check "SIGUSR2 can't quit it while locked" alive "$mc"
 c ws 3 > /dev/null 2>&1
 check "taskbars can't switch workspace while locked" has "ws 1 active"
+env kill -s RTMIN+13 "$mc"
 check "the locker can unlock" soon grep -qx unlocked "$t/lock"
+check "nor did SIGRTMIN move windows while locked" soon has "top a active shown fullscreen"
 
 kill -USR2 "$mc"
 check "SIGUSR2 quits it once unlocked" soon dead "$mc"

@@ -29,6 +29,26 @@ understood or enjoyed by a great deal of neophytes!
 
 However, she will keep The Black Lodge at bay for the forseeable future. 93.
 
+* Signals
+
+Bars and scripts drive her with signals, as [[https://github.com/tslight/ivory][Ivory]] does:
+
+| Signal                  | Does                                                   |
+|-------------------------+--------------------------------------------------------|
+| SIGUSR1                 | turns the displays off; any input wakes them           |
+| SIGUSR2                 | quits cleanly (not while locked)                       |
+| SIGINT, SIGTERM, SIGHUP | quit with an error status                              |
+| SIGRTMIN+n              | moves the focused window to workspace n and follows it |
+| SIGRTMIN+10+n           | moves the focused window to workspace n, staying put   |
+| SIGRTMIN+21             | toggles the split side by side                         |
+| SIGRTMIN+22             | toggles the split one above the other                  |
+
+The realtime ones are ignored while locked.
+
+#+begin_src sh
+  pkill -RTMIN+2 -x moonchild   # this window to workspace 2, and go there
+#+end_src
+
 * Testing
 
 #+begin_src sh
@@ -38,6 +58,7 @@ However, she will keep The Black Lodge at bay for the forseeable future. 93.
 builds moonchild with the address and undefined behaviour sanitizers, with
 nothing autostarted, and runs it headless in a private runtime folder. A small
 Wayland client then drives it the way bars and lockers do: workspaces, focus,
-fullscreen, closing windows, a bar's reserved space, and locking. Nothing
+fullscreen, closing windows, a bar's reserved space, and locking; the signals
+above move and split windows. Nothing
 touches your session. CI runs the same tests, and ivory's, before any package
 is published.
