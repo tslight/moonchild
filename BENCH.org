@@ -5,8 +5,8 @@ Wayland compositors. The big table with everything is at the bottom.
 
 moonchild no longer has a bar of its own: it moved out into [[https://github.com/tslight/ivory][ivory]], a separate
 client, which has its own benchmark against the other Wayland bars. No
-compositor here ran a bar, so these numbers compare like with like. Running
-ivory costs another 2.5 MB and nothing while idle (see ivory's bench.org).
+compositor in the main tables ran a bar, so they compare like with like. How
+moonchild does with ivory running, as you'd use it, has its own section.
 
 * Method
 
@@ -97,7 +97,7 @@ code is counted, not the libraries it builds on.
 
 moonchild is a little over half of dwl's size. Its stripped binary is 77 KB
 against dwl's 98 KB, and it links only wlroots, wayland-server, xkbcommon,
-libinput and libm. ivory is another 1,591 lines and 84 KB.
+libinput and libm. ivory is another 1,600 lines and 85 KB.
 
 * Results: software rendering (sw)
 
@@ -127,6 +127,34 @@ libinput and libm. ivory is another 1,591 lines and 84 KB.
 
 Thread counts here include Mesa's threads: every compositor has at least 4.
 
+* With ivory
+
+moonchild as you'd run it: a build whose only autostart is ivory, so ivory
+counts as one of its children and every figure covers both. Both rows were
+measured in the same session. GPU memory came out about 8 MB higher for
+moonchild alone than in the main table, so compare these two rows with each
+other, not across tables.
+
+| Setup | Env | Threads | Idle PSS (RSS), MB | Idle CPU % | Idle wakeups/s | Fullscreen flood CPU % | Tiled flood CPU % | 4 windows PSS (RSS), MB |
+|-
+| moonchild | sw | 1 | 6.7 (13.5) | 0.00 | 0.00 | 0.50 | 0.50 | 6.6 (13.5) |
+| moonchild + ivory | sw | 2 | 9.1 (23.5) | 0.00 | 0.08 | 0.51 | 4.16 | 12.6 (30.6) |
+| moonchild | gpu | 4 | 30.5 (67.5) | 0.00 | 0.00 | 8.2 | 8.3 | 39.2 (85.0) |
+| moonchild + ivory | gpu | 5 | 33.2 (78.3) | 0.00 | 0.07 | 8.4 | 8.6 | 43.4 (95.7) |
+
+- *ivory adds 2.4 to 2.7 MB at idle and about 5 context switches a minute,*
+  all from its once-a-minute clock tick (and the battery read every fifth).
+  Idle CPU stays at zero.
+- *Fullscreen costs the same with or without it:* a fullscreen window covers
+  the bar, and is still scanned out.
+- *A tiled window costs what it does in dwl and sway once the bar is there:*
+  4.2% of a core in software, against 0.5% alone, because it no longer covers
+  the whole output and has to be composited. On the GPU the difference is lost
+  in the cost of nesting.
+- *With 4 windows the pair use 12.6 MB in software,* 6 MB more than moonchild
+  alone: ivory's own 2.4 MB, its icons for the open windows, and, most likely,
+  moonchild now compositing a window it used to scan out.
+
 * Findings
 
 1. *Idle is now truly idle.* moonchild uses no CPU and has no wakeups at all.
@@ -150,8 +178,8 @@ Thread counts here include Mesa's threads: every compositor has at least 4.
    moonchild's tiled number is the same as its fullscreen one only because,
    with no bar reserving space, its monocle window covers the whole output and
    is scanned out too. With ivory taking its 48 pixels, the window is
-   composited, and should cost what dwl's and sway's tiled windows do, about
-   4%.
+   composited, and costs what dwl's and sway's tiled windows do, 4.2% (see
+   "With ivory").
 
 4. *sway isn't cheaper at compositing.* The previous run of this benchmark
    found sway compositing a tiled window at a third of moonchild's and dwl's
@@ -199,15 +227,11 @@ source.
 
 * Suggestions
 
-1. *Benchmark moonchild with ivory running.* This run measured each on its
-   own. Measuring the pair would put a number on the tiled cost in finding 3
-   and show the whole desktop's idle cost in one figure.
-
-2. *Keep features in external tools where they already exist.* The power menu,
+1. *Keep features in external tools where they already exist.* The power menu,
    launcher and clipboard menu run fuzzel, and the bar is ivory. Moving them
    out is what brought moonchild to dwl's memory with half its code.
 
-3. *Nothing to fix at idle.* No CPU and no wakeups is the floor; the thing to
+2. *Nothing to fix at idle.* No CPU and no wakeups is the floor; the thing to
    watch is that new features keep it there, which means no timers in the
    compositor.
 

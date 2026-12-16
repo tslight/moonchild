@@ -34,31 +34,13 @@ static const int swipenatural      = 1; /* content follows fingers */
 	"f=\"$d/$(date +%F-%H%M%S).png\"; " cmd " \"$f\" && wl-copy -t image/png <\"$f\"")
 #define LOCKCMD "waylock -fork-on-lock -init-color 0x000000 -input-color 0x7c3aed -fail-color 0xcc0000"
 static const char *lockcmd[] = { "/bin/sh", "-c", LOCKCMD, NULL };
-/* menus: MENUCOLS and MENULINES say how much fits on the screen */
-#define MENUARGS "-f monospace:size=11:weight=bold --minimal-lines -x 8 -y 8 -B 2 -r 0 " \
-	"-b 000000ff -t bbbbbbff -s 7c3aedff -S ffffffff -C 7c3aedff -m ffffffff"
+/* ivory-menu: MENUCOLS and MENULINES say how much fits on the screen */
 static const int menucell[] = { 9, 20 }; /* the font's character width, row height in fuzzel */
-/* the launcher lists as many lines as fuzzel will have apps: those not hidden
- * from desktop files, the first of each id */
-static const char *menucmd[] = { "/bin/sh", "-c",
-	"n=$(IFS=:; for p in ${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do "
-	"find -L \"$p/applications\" -name '*.desktop' -printf '%P\\t%p\\n' 2>/dev/null; done | awk -F'\\t' "
-	"'!s[$1]++ { ok = 1; e = 0; while ((getline l < $2) > 0) if (l ~ /^\\[/) e = l == \"[Desktop Entry]\"; "
-	"else if (e && l ~ /^(NoDisplay|Hidden) *= *true/) ok = 0; else if (e && sub(/^TryExec *= */, \"\", l) "
-	"&& system(\"command -v \\\"\" l \"\\\" >/dev/null\")) ok = 0; close($2); n += ok } END { print n + 0 }'); "
-	"fuzzel -l $((n < MENULINES ? n : MENULINES)) "
-	MENUARGS, NULL };
-static const char *clipcmd[] = { "/bin/sh", "-c",
-	"w=$(cliphist list | wc -L); w=$((w < 10 ? 10 : w < $MENUCOLS ? w + 1 : $MENUCOLS)); "
-	"cliphist list | fuzzel --dmenu -l $MENULINES -w $w -p 'clipboard ' " MENUARGS
-	" | cliphist decode | wl-copy", NULL };
+static const char *menucmd[] = { "ivory-menu", "launcher", NULL };
+static const char *clipcmd[] = { "ivory-menu", "clipboard", NULL };
 /* $PPID is moonchild: SIGUSR2 quits it to the tty; SIGRTMIN toggles ivory's caffeine */
+static const char *powermenu[] = { "/bin/sh", "-c", "MENUQUIT=\"kill -USR2 $PPID\" exec ivory-menu power", NULL };
 #define CAFFEINE "pkill -RTMIN -x ivory"
-static const char *powermenu[] = { "/bin/sh", "-c",
-	"c=$(printf 'lock\\ncaffeine\\nquit\\nlogout\\nsuspend\\nreboot\\npoweroff' | fuzzel --dmenu -l 7 -w 9 "
-	"--hide-prompt " MENUARGS "); "
-	"case $c in lock) " LOCKCMD ";; caffeine) " CAFFEINE ";; quit) kill -USR2 $PPID;; logout) loginctl terminate-session \"$XDG_SESSION_ID\";; "
-	"suspend|reboot|poweroff) systemctl $c;; esac", NULL };
 static const char *volup[]      = { "wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", "5%+", NULL };
 static const char *voldown[]    = { "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-", NULL };
 static const char *brightup[]   = { "brightnessctl", "-q", "set", "5%+", NULL };

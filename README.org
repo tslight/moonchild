@@ -28,3 +28,16 @@ She aims to be small, simple, opinionated, paradoxical and probably won't be
 understood or enjoyed by a great deal of neophytes!
 
 However, she will keep The Black Lodge at bay for the forseeable future. 93.
+
+* Testing
+
+#+begin_src sh
+  make test
+#+end_src
+
+builds moonchild with the address and undefined behaviour sanitizers, with
+nothing autostarted, and runs it headless in a private runtime folder. A small
+Wayland client then drives it the way bars and lockers do: workspaces, focus,
+fullscreen, closing windows, a bar's reserved space, and locking. Nothing
+touches your session. CI runs the same tests, and ivory's, before any package
+is published.
