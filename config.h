@@ -51,7 +51,7 @@ static const char *autostart[] = {
 	"wlsunset -S 09:00 -s 17:00 -T 6000 -t 3500",
 	/* dim at 90s, off at 3m, lock at 5m, suspend at 15m */
 	"swayidle -w timeout 90 'brightnessctl -q -s set 1%' resume 'brightnessctl -q -r' "
-		"timeout 180 'pkill -USR1 -x moonchild' "
+		"timeout 180 'echo off >> \"$MOONCHILD\"' "
 		"timeout 300 'ivory-menu lock' timeout 900 'systemctl suspend' before-sleep 'ivory-menu lock'",
 	NULL,
 };
@@ -93,7 +93,7 @@ static const Key keys[] = {
 	{ MODKEY|CTRL,   XKB_KEY_t,                 launch,        { .v = termcmd + 1 } },
 	{ MODKEY|CTRL,   XKB_KEY_e,                 launch,        { .v = editcmd + 1 } },
 	{ MODKEY|CTRL,   XKB_KEY_w,                 launch,        { .v = wwwcmd + 1 } },
-	{ MODKEY|SHIFT,  XKB_KEY_p,                 displayoff,    { 0 } },
+	{ MODKEY|SHIFT,  XKB_KEY_p,                 displays,      { 0 } },
 	{ MODKEY|SHIFT,  XKB_KEY_3,                 spawn,         SHOT("grim") },
 	{ MODKEY|SHIFT,  XKB_KEY_4,                 spawn,         SHOT("g=$(slurp) && grim -g \"$g\"") },
 	{ 0,             XKB_KEY_Print,             spawn,         SHOT("grim") },

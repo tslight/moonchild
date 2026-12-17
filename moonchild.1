@@ -185,52 +185,45 @@ Other gestures go to the window under the pointer.
 .PP
 Touchpads use natural scrolling and disable themselves while typing; tapping
 doesn't click.
-.SH SIGNALS
-Bars and scripts drive moonchild with signals, sent for example with
-.BR pkill (1):
+.SH COMMANDS
+Bars and scripts drive moonchild by writing lines to the FIFO named by
+.BR $MOONCHILD ,
+which it makes at start and removes on exit:
 .PP
 .EX
-pkill \-RTMIN+2 \-x moonchild   # this window to workspace 2, and go there
+echo "follow 2" >> "$MOONCHILD"   # this window to workspace 2, and go there
 .EE
 .TP
-.B SIGUSR1
+.B off
 Turn the displays off; any input wakes them.
 .TP
-.B SIGUSR2
+.B quit
 Quit, with status 0.
-Ignored while the screen is locked.
 .TP
-.BR SIGINT ", " SIGTERM ", " SIGHUP
-Quit, with status 1.
-.TP
-.BI SIGRTMIN+ n
+.BI follow " n"
 Move the focused window to workspace
 .IR n ,
 from 1, and follow it.
 .TP
-.BI SIGRTMIN+10+ n
+.BI send " n"
 Move the focused window to workspace
 .IR n ,
 staying put.
 .TP
-.B SIGRTMIN+21
+.B beside
 Toggle the split side by side.
 .TP
-.B SIGRTMIN+22
+.B below
 Toggle the split one above the other.
 .TP
-.B SIGRTMIN+23
+.B earlier
 Move the focused window a place earlier.
 .TP
-.B SIGRTMIN+24
+.B later
 Move the focused window a place later.
 .TP
-.B SIGRTMIN+25
-Queued with a value
-.IR f "\~\(mu\~256\~+\~" t ,
-for example with
-.BR "pkill \-q" ,
-move the window at place
+.BI move " f t"
+Move the window at place
 .I f
 on the workspace to place
 .IR t ,
@@ -238,15 +231,14 @@ counting from 1.
 The focus stays where it is: this is how
 .BR ivory (1)
 drags an app.
-Without a value it does nothing.
 .PP
-The realtime signals act on the monitor under the pointer, and are ignored
-while the screen is locked.
-The other realtime signals from
-.B SIGRTMIN+1
-to
-.B SIGRTMIN+25
-are always ignored, so a stray one doesn't end the session.
+All but
+.B off
+act on the monitor under the pointer and are ignored while the screen is
+locked; unknown lines are ignored.
+.SH SIGNALS
+.BR SIGINT ", " SIGTERM " and " SIGHUP
+quit, with status 1.
 .SH TASKBARS
 moonchild offers
 .B wlr\-foreign\-toplevel\-management
@@ -277,7 +269,7 @@ in
 .I config.h
 work (by default the lock key and the media keys), and neither the keyboard
 nor
-.B SIGUSR2
+.B quit
 can quit it.
 A locker that crashes leaves the screen locked.
 .PP
@@ -322,14 +314,18 @@ Required: where the Wayland socket is made.
 .B WAYLAND_DISPLAY
 Set for the apps moonchild starts.
 .TP
+.B MOONCHILD
+Set for the apps moonchild starts: the FIFO it reads commands from,
+.IR $XDG_RUNTIME_DIR/moonchild\-$WAYLAND_DISPLAY .
+.BR ivory\-menu (1)
+offers Quit when it is set.
+.TP
 .B XDG_CURRENT_DESKTOP
 Set to
 .B moonchild
 for the apps it starts, unless already set.
 .BR ivory (1)
-and
-.BR ivory\-menu (1)
-check it.
+checks it.
 .TP
 .BR XKB_DEFAULT_LAYOUT ", " XKB_DEFAULT_MODEL ", " XKB_DEFAULT_VARIANT ", " XKB_DEFAULT_OPTIONS
 Used for whatever the keyboard settings in
@@ -348,11 +344,11 @@ wlroots' own settings, for example to run headless or nested.
 .I /usr/share/wayland\-sessions/moonchild.desktop
 The session entry for display managers.
 .SH EXIT STATUS
-0 when quit from the power menu,
-.BR SIGUSR2 ,
-or
+0 when quit from the power menu, the
+.B quit
+command, or
 .BR Ctrl+Alt+BackSpace ;
-1 when ended by another signal or an error.
+1 when ended by a signal or an error.
 .SH EXAMPLES
 Start it from a virtual terminal:
 .PP
@@ -369,13 +365,13 @@ moonchild \-s foot
 Move the focused window to workspace 3 without following it:
 .PP
 .EX
-pkill \-RTMIN+13 \-x moonchild
+echo "send 3" >> "$MOONCHILD"
 .EE
 .PP
 Move the fourth window on the workspace to the front:
 .PP
 .EX
-pkill \-RTMIN+25 \-q $((4 * 256 + 1)) \-x moonchild
+echo "move 4 1" >> "$MOONCHILD"
 .EE
 .SH SEE ALSO
 .BR ivory (1),

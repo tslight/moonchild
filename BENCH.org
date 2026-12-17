@@ -50,10 +50,12 @@ Notes on the numbers:
   CPU figures: dwl's sw fullscreen (23%), sway's gpu fullscreen (19%), umbriel's
   gpu tiled (15%) and niri's gpu fullscreen (40%).
 - moonchild's rows, alone and with ivory, were measured again on 2026-12-17
-  with this tree; the other compositors' rows are from the first run. Memory
-  shifts by up to a few MB between sessions, on the GPU most of all, so the
-  closest comparisons are within one run: the old and new moonchild, run side
-  by side in software, both idled at 7.3 MB.
+  with this tree, after its commands moved from signals to a FIFO; the other
+  compositors' rows are from the first run. Memory and GPU CPU shift between
+  sessions, so the closest comparisons are within one run. The GPU row alone
+  is the median of six runs with the build before the FIFO alternating with
+  this one in the same session: this one used 7.3% of a core flooding against
+  the old build's 8.1% (which swung from 7.1 to 9.7%), and the same memory.
 
 ** Keeping it off the real session
 
@@ -68,8 +70,8 @@ Notes on the numbers:
   compositor could take over the real seat or reach the real session bus.
 - moonchild's autostart (ivory, swayidle, wlsunset and so on) was stripped from
   the build it ran.
-- moonchild ran as a copy named =mcbench=. The real session's swayidle sends
-  =pkill -USR1 -x moonchild= after 3 minutes idle, which reaches every process
+- moonchild ran as a copy named =mcbench=. The real session's swayidle used to
+  send =pkill -USR1 -x moonchild= after 3 minutes idle, which reaches every process
   of that name: in the first attempt at the 2026-12-17 run it turned the
   benchmark's displays off whenever the machine was left alone, and half the
   runs drew nothing.
@@ -91,7 +93,7 @@ code is counted, not the libraries it builds on.
 | tinywl        |    699 | wlroots' example compositor                                       |
 | wsxwm         |    859 | on swc                                                            |
 | hevel         |  1,746 | on neuswc                                                         |
-| *moonchild*   | *2,431* | moonchild.c and config.h                                         |
+| *moonchild*   | *2,468* | moonchild.c and config.h                                         |
 | velox         |  2,318 | on swc, plus a separate status bar client                         |
 | dwl           |  4,060 | dwl.c, util.c, config                                             |
 | neuwm         |  4,176 | on neuswc, including its Lua                                      |
@@ -105,16 +107,16 @@ code is counted, not the libraries it builds on.
 | umbriel       | 91,083 | src/ (C++), plus a 20,243-line scenefx fork it bundles            |
 | Hyprland      | 108,423 | src/ (C++); its aquamarine and hyprutils libraries not counted   |
 
-moonchild is 60% of dwl's size. Its stripped binary is 81 KB against dwl's
+moonchild is 61% of dwl's size. Its stripped binary is 81 KB against dwl's
 98 KB, and it links only wlroots, wayland-server, xkbcommon, libinput and libm.
-ivory is another 1,659 lines and 85 KB, plus ivory-menu, the 42-line script
+ivory is another 1,710 lines and 89 KB, plus ivory-menu, the 42-line script
 both use for their menus.
 
 * Results: software rendering (sw)
 
 | Compositor | Startup (ms) | Threads | Idle PSS (RSS), MB | Idle CPU % | Idle wakeups/s | Fullscreen flood CPU % | Wakeups/s | Tiled flood CPU % | Wakeups/s | 4 windows PSS (RSS), MB |
 |-
-| moonchild | 19 | 1 | 7.3 (13.9) | 0.00 | 0.0 | 0.6 | 125 | 0.6 | 125 | 7.3 (13.9) |
+| moonchild | 21 | 1 | 7.3 (13.9) | 0.00 | 0.0 | 0.5 | 125 | 0.5 | 125 | 7.2 (13.9) |
 | dwl | 20 | 1 | 6.8 (13.7) | 0.00 | 0.0 | 0.6 | 125 | 4.3 | 122 | 8.5 (17.2) |
 | tinywl | 12 | 1 | 5.6 (12.1) | 0.00 | 0.0 | 2.0 | 124 | 2.0 | 124 | 7.5 (15.9) |
 | river | 12 | 2 | 7.5 (16.5) | 0.00 | 0.0 | 2.1 | 124 | 2.0 | 124 | 9.4 (20.1) |
@@ -126,7 +128,7 @@ both use for their menus.
 
 | Compositor | Startup (ms) | Threads | Idle PSS (RSS), MB | Idle CPU % | Idle wakeups/s | Fullscreen flood CPU % | Wakeups/s | Tiled flood CPU % | Wakeups/s | 4 windows PSS (RSS), MB |
 |-
-| moonchild | 84 | 4 | 27.8 (69.1) | 0.00 | 0.0 | 7.2 | 187 | 7.1 | 187 | 37.3 (87.1) |
+| moonchild | 83 | 4 | 25.7 (69.0) | 0.00 | 0.0 | 7.3 | 187 | 7.4 | 187 | 35.4 (87.5) |
 | dwl | 90 | 4 | 22.0 (51.6) | 0.00 | 0.0 | 8.5 | 190 | 8.7 | 190 | 27.5 (59.1) |
 | tinywl | 83 | 4 | 28.5 (64.1) | 0.00 | 0.0 | 4.8 | 189 | 4.7 | 189 | 32.7 (71.4) |
 | river | 83 | 5 | 31.8 (70.4) | 0.00 | 0.0 | 4.3 | 189 | 4.3 | 189 | 37.0 (79.1) |
@@ -146,10 +148,10 @@ measured on 2026-12-17, with this tree.
 
 | Setup | Env | Threads | Idle PSS (RSS), MB | Idle CPU % | Idle wakeups/s | Fullscreen flood CPU % | Tiled flood CPU % | 4 windows PSS (RSS), MB |
 |-
-| moonchild | sw | 1 | 7.3 (13.9) | 0.00 | 0.00 | 0.56 | 0.56 | 7.3 (13.9) |
-| moonchild + ivory | sw | 2 | 9.8 (24.1) | 0.00 | 0.08 | 0.53 | 4.18 | 13.3 (31.5) |
-| moonchild | gpu | 4 | 27.8 (69.1) | 0.00 | 0.00 | 7.2 | 7.1 | 37.3 (87.1) |
-| moonchild + ivory | gpu | 5 | 28.7 (79.7) | 0.00 | 0.08 | 8.7 | 8.9 | 39.3 (98.1) |
+| moonchild | sw | 1 | 7.3 (13.9) | 0.00 | 0.00 | 0.51 | 0.52 | 7.2 (13.9) |
+| moonchild + ivory | sw | 2 | 9.9 (24.3) | 0.00 | 0.08 | 0.52 | 4.05 | 13.3 (31.7) |
+| moonchild | gpu | 4 | 25.7 (69.0) | 0.00 | 0.00 | 7.3 | 7.4 | 35.4 (87.5) |
+| moonchild + ivory | gpu | 5 | 28.4 (79.7) | 0.00 | 0.08 | 7.4 | 8.9 | 39.0 (98.1) |
 
 - *ivory adds about 2.5 MB at idle in software and about 5 context switches a
   minute,*
@@ -158,7 +160,7 @@ measured on 2026-12-17, with this tree.
 - *Fullscreen costs the same with or without it:* a fullscreen window covers
   the bar, and is still scanned out.
 - *A tiled window costs what it does in dwl and sway once the bar is there:*
-  4.2% of a core in software, against 0.6% alone, because it no longer covers
+  4.1% of a core in software, against 0.5% alone, because it no longer covers
   the whole output and has to be composited. On the GPU the difference is lost
   in the cost of nesting.
 - *With 4 windows the pair use 13.3 MB in software,* 6 MB more than moonchild
@@ -198,7 +200,7 @@ software rendering, to look for anything left to win.
    decoded icons, moonchild idled at 6.7 MB PSS in software in the first run,
    against 6.8 MB for dwl, 5.6 MB for tinywl and 10.2 MB for sway (7.3 MB in
    the later run, where the old build measured the same). With ivory running
-   beside it, the pair use about 9.8 MB, less than the 10.5 MB moonchild used
+   beside it, the pair use about 9.9 MB, less than the 10.5 MB moonchild used
    with the bar built in.
 
 3. *Software rendering: fullscreen is nearly free for every wlroots
@@ -209,7 +211,7 @@ software rendering, to look for anything left to win.
    moonchild's tiled number is the same as its fullscreen one only because,
    with no bar reserving space, its monocle window covers the whole output and
    is scanned out too. With ivory taking its 48 pixels, the window is
-   composited, and costs what dwl's and sway's tiled windows do, 4.2% (see
+   composited, and costs what dwl's and sway's tiled windows do, 4.1% (see
    "With ivory").
 
 4. *sway isn't cheaper at compositing.* The previous run of this benchmark
@@ -221,7 +223,7 @@ software rendering, to look for anything left to win.
 
 5. *GPU, nested: the wlroots compositors are all alike.* In the first run
    moonchild, dwl, sway and mango used 8.5 to 8.8% of a core, fullscreen or
-   tiled (moonchild 7.2% in the later run). tinywl and river
+   tiled (moonchild 7.3% in the later run). tinywl and river
    used half that, again because foot stays small. umbriel, niri and Hyprland
    used 9 to 12.5%, and niri woke two and a half times as often as the rest.
 
@@ -261,7 +263,7 @@ source.
 
 1. *Keep features in external tools where they already exist.* The power menu,
    launcher and clipboard menu run fuzzel, and the bar is ivory. Moving them
-   out is what brought moonchild to dwl's memory with 60% of its code.
+   out is what brought moonchild to dwl's memory with 61% of its code.
 
 2. *Nothing to fix at idle.* No CPU and no wakeups is the floor; the thing to
    watch is that new features keep it there, which means no timers in the
@@ -275,7 +277,7 @@ row is from the 2026-12-17 run, the rest from the first.
 
 | Compositor | Lang | Version | SLOC | Binary | Threads sw/gpu | Startup ms sw/gpu | Idle PSS MB sw/gpu | Idle RSS MB sw/gpu | Idle CPU % gpu | Idle wakeups/s sw/gpu | Fullscreen CPU % sw/gpu | Tiled CPU % sw/gpu | Flood wakeups/s sw/gpu | 4 win PSS MB sw/gpu | 4 win RSS MB sw/gpu |
 |-
-| moonchild | C | this tree | 2,431 | 81 KB | 1 / 4 | 19 / 84 | 7.3 / 27.8 | 13.9 / 69.1 | 0.00 | 0.0 / 0.0 | 0.6 / 7.2 | 0.6 / 7.1 | 125 / 187 | 7.3 / 37.3 | 13.9 / 87.1 |
+| moonchild | C | this tree | 2,468 | 81 KB | 1 / 4 | 21 / 83 | 7.3 / 25.7 | 13.9 / 69.0 | 0.00 | 0.0 / 0.0 | 0.5 / 7.3 | 0.5 / 7.4 | 125 / 187 | 7.2 / 35.4 | 13.9 / 87.5 |
 | dwl | C | main ab96b8f | 4,060 | 98 KB | 1 / 4 | 20 / 90 | 6.8 / 22.0 | 13.7 / 51.6 | 0.00 | 0.0 / 0.0 | 0.6 / 8.5 | 4.3 / 8.7 | 125 / 190 | 8.5 / 27.5 | 17.2 / 59.1 |
 | tinywl | C | wlroots 0.20.2 | 699 | 27 KB | 1 / 4 | 12 / 83 | 5.6 / 28.5 | 12.1 / 64.1 | 0.00 | 0.0 / 0.0 | 2.0 / 4.8 | 2.0 / 4.7 | 124 / 189 | 7.5 / 32.7 | 15.9 / 71.4 |
 | river | Zig | 0.5.2 + tinyrwm | 11,862 | 983 KB | 2 / 5 | 12 / 83 | 7.5 / 31.8 | 16.5 / 70.4 | 0.00 | 0.0 / 0.0 | 2.1 / 4.3 | 2.0 / 4.3 | 124 / 189 | 9.4 / 37.0 | 20.1 / 79.1 |

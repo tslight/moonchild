@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -94,8 +94,8 @@ struct Client {
 	struct wlr_scene_tree *scene;
 	Monitor *mon;   /* NULL while unmapped or with no outputs; a dialog's is root(c)->mon */
 	Client *parent; /* set for a dialog: floats over its parent */
-	int ws;         /* likewise */
-	struct wlr_foreign_toplevel_handle_v1 *ftl; /* for taskbars, while mapped */
+	int ws;
+	struct wlr_foreign_toplevel_handle_v1 *ftl; /* while mapped */
 	struct wl_listener map, unmap, commit, configure, destroy, fullscreen_req,
 		maximize_req, appid, title, deco_mode, deco_destroy,
 		ftl_activate, ftl_close, ftl_fullscreen, ftl_rect;
@@ -123,7 +123,7 @@ typedef struct {
 
 /* function declarations */
 static void cycle(const Arg *arg);
-static void displayoff(const Arg *arg);
+static void displays(const Arg *arg);
 static void focusorspawn(const Arg *arg);
 static void focusstep(const Arg *arg);
 static void killclient(const Arg *arg);
@@ -169,10 +169,9 @@ static Monitor *resizing;   /* whose split divider is being dragged */
 static Client *warped;      /* focused when the pointer was last brought along */
 static double edgex, edgey; /* pointer pushed past the layout's edges */
 static uint32_t edgetime;   /* when it last moved */
-static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
-static struct wl_event_source *sigsrc; /* sigs and all of RTMIN+1..25, else one kills */
-static int sigfd;
-_Static_assert(NWS <= 10, "the signals number workspaces up to 10");
+static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+static struct wl_event_source *srcs[LENGTH(sigs) + 1]; /* sigs, then ctl; removed at exit */
+static char ctlpath[PATH_MAX]; /* $MOONCHILD */
 static struct wlr_backend *backend;
 static struct wlr_session *session;
 static struct wlr_renderer *drw;
@@ -212,7 +211,7 @@ static Client *previewc;      /* a taskbar's hovered window, shown beside previe
 static struct wlr_box previewr;
 static int cyclemode;         /* 1 this workspace, 2 cycleid's windows, 3 all */
 static char cycleid[128];
-static int asleep;              /* displays off */
+static int asleep;
 static int lockpending;         /* locked not yet sent */
 static struct wlr_idle_notifier_v1 *idle;
 static struct wlr_idle_inhibit_manager_v1 *inhibitmgr;
@@ -1219,7 +1218,7 @@ newlock(struct wl_listener *l, void *data)
 	struct wlr_session_lock_v1 *lock = data;
 	Monitor *m;
 
-	if (curlock) { /* already locked by a live locker */
+	if (curlock) {
 		wlr_session_lock_v1_destroy(lock);
 		return;
 	}
@@ -1391,7 +1390,6 @@ cycleend(int commit)
 	focus(c ? c : selclient());
 }
 
-/* move the focused window to workspace ws, and go there too if follow */
 static void
 sendto(int ws, int follow)
 {
@@ -1452,19 +1450,20 @@ cycle(const Arg *arg)
 		cycleend(1);
 }
 
+/* .i 1 turns the displays on, 0 off */
 static void
-poweroutputs(int on)
+displays(const Arg *arg)
 {
 	struct wlr_output_state st;
 	Monitor *m;
 
 	wl_list_for_each(m, &mons, link) {
 		wlr_output_state_init(&st);
-		wlr_output_state_set_enabled(&st, on);
+		wlr_output_state_set_enabled(&st, arg->i);
 		wlr_output_commit_state(m->output, &st);
 		wlr_output_state_finish(&st);
 	}
-	asleep = !on;
+	asleep = !arg->i;
 	checklocked();
 	redraw();
 }
@@ -1488,7 +1487,7 @@ wake(void)
 	active();
 	if (!asleep)
 		return 0;
-	poweroutputs(1);
+	displays(&(Arg){ .i = 1 });
 	return 1;
 }
 
@@ -1535,12 +1534,6 @@ createinhibitor(struct wl_listener *l, void *data)
 	struct wl_listener *dl = ecalloc(1, sizeof(*dl));
 	LISTEN(&in->events.destroy, dl, inhibitordestroy);
 	redraw();
-}
-
-static void
-displayoff(const Arg *arg)
-{
-	poweroutputs(0);
 }
 
 static void
@@ -1634,12 +1627,11 @@ movestep(const Arg *arg)
 		moveto(c, n, arg->i > 0);
 }
 
-/* never while locked. a quit exits 0, anything else (a signal) 1: a login
- * shell can then hand itself back only to the user who quit */
+/* only a quit exits 0: a login shell can then hand itself back only to the user who quit */
 static void
 quit(const Arg *arg)
 {
-	if (locked) /* not from the lock screen, whatever asks */
+	if (locked)
 		return;
 	quitting = 1;
 	wl_display_terminate(dpy);
@@ -1695,49 +1687,55 @@ launch(const Arg *arg)
 	spawn(&(Arg){ .v = argv });
 }
 
-/* SIGUSR1 turns the displays off, e.g. from swayidle (any input wakes them);
- * SIGUSR2 quits as quit does, e.g. from the power menu; SIGRTMIN+n moves the
- * focused window to workspace n and follows it, SIGRTMIN+10+n only moves it,
- * SIGRTMIN+21 and +22 toggle the split beside and below, +23 and +24 move the
- * focused window a place earlier and later, +25 queued with from * 256 + to
- * the window at place from to place to, all on the monitor under the pointer,
- * e.g. from a taskbar; the rest quit with an error */
+/* a line written to $MOONCHILD, as moonchild(1) describes */
 static void
-signalled(int sig, int v)
+ctl(char *s)
 {
+	static const char *cmds[] = { "off", "quit", "follow", "send", "beside", "below",
+		"earlier", "later", "move" };
 	Client *c, *n;
 	Monitor *m;
+	char w[16];
+	int i, a = 0, b = 0;
 
-	if (sig == SIGUSR1)
-		displayoff(NULL);
-	else if (sig == SIGUSR2)
-		quit(NULL);
-	else if (sig < SIGRTMIN)
-		wl_display_terminate(dpy);
-	if (sig < SIGRTMIN || locked)
+	if (sscanf(s, "%15s %d %d", w, &a, &b) < 1)
+		return;
+	for (i = 0; i < (int)LENGTH(cmds) && strcmp(w, cmds[i]); i++)
+		;
+	if (i < 2)
+		(i ? quit : displays)(&(Arg){ 0 });
+	if (i < 2 || locked)
 		return;
 	if ((m = monat(cursor->x, cursor->y)) && m != selmon) { /* whose bar was clicked */
 		selmon = m;
 		focus(selclient());
 	}
-	if (sig == SIGRTMIN + 25) {
-		if (selmon && (c = atplace(selmon, v >> 8)) && (n = atplace(selmon, v & 0xff)) && c != n)
-			moveto(c, n, (v >> 8) < (v & 0xff));
-	} else if (sig > SIGRTMIN + 22)
-		movestep(&(Arg){ .i = sig == SIGRTMIN + 23 ? -1 : +1 });
-	else if (sig > SIGRTMIN + 20)
-		togglesplit(&(Arg){ .i = sig - SIGRTMIN - 20 });
-	else
-		sendto((sig - SIGRTMIN - 1) % 10, sig - SIGRTMIN <= 10);
+	if (i < 4)
+		sendto(a - 1, i == 2);
+	else if (i < 8)
+		(i < 6 ? togglesplit : movestep)(&(Arg){ .i = i < 6 ? i - 3 : i == 6 ? -1 : +1 });
+	else if (i == 8 && selmon && (c = atplace(selmon, a)) && (n = atplace(selmon, b)) && c != n)
+		moveto(c, n, a < b);
 }
 
+/* each line arrives whole: echo writes it at once */
 static int
-onsignal(int fd, uint32_t mask, void *data)
+onctl(int fd, uint32_t mask, void *data)
 {
-	struct signalfd_siginfo si;
+	char buf[PIPE_BUF + 1], *l, *p;
+	ssize_t r;
 
-	while (read(fd, &si, sizeof(si)) == sizeof(si))
-		signalled(si.ssi_signo, si.ssi_int); /* 0 unless queued */
+	while ((r = read(fd, buf, PIPE_BUF)) > 0)
+		for (buf[r] = '\0', l = strtok_r(buf, "\n", &p); l; l = strtok_r(NULL, "\n", &p))
+			ctl(l);
+	return 0;
+}
+
+/* SIGINT, SIGTERM and SIGHUP quit with an error */
+static int
+onsignal(int sig, void *data)
+{
+	wl_display_terminate(dpy);
 	return 0;
 }
 
@@ -1750,7 +1748,7 @@ tag(const Arg *arg)
 static void
 tagstep(const Arg *arg)
 {
-	if (selmon) /* wraps, as wsstep */
+	if (selmon)
 		sendto((selmon->ws + arg->i + NWS) % NWS, 1);
 }
 
@@ -1803,7 +1801,7 @@ view(const Arg *arg)
 static void
 wsstep(const Arg *arg)
 {
-	if (selmon) /* wraps; 0 is the previous workspace */
+	if (selmon) /* 0 is the previous workspace */
 		view(&(Arg){ .i = (selmon->ws + arg->i + NWS) % NWS });
 }
 
@@ -2512,20 +2510,14 @@ setup(void)
 	struct wlr_xdg_shell *xdg_shell;
 	struct xkb_context *ctx;
 	float col[4];
-	sigset_t set;
 	int i;
 
 	if (!(dpy = wl_display_create()))
 		die("cannot create display");
 	loop = wl_display_get_event_loop(dpy);
-	sigemptyset(&set);
 	for (i = 0; i < (int)LENGTH(sigs); i++)
-		sigaddset(&set, sigs[i]);
-	for (i = 1; i <= 25; i++)
-		sigaddset(&set, SIGRTMIN + i);
-	if (sigprocmask(SIG_BLOCK, &set, NULL) || (sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK)) < 0
-			|| !(sigsrc = wl_event_loop_add_fd(loop, sigfd, WL_EVENT_READABLE, onsignal, NULL)))
-		die("cannot handle signals");
+		if (!(srcs[i] = wl_event_loop_add_signal(loop, sigs[i], onsignal, NULL)))
+			die("cannot handle signals");
 	if (!(backend = wlr_backend_autocreate(loop, &session)))
 		die("cannot create backend");
 	if (!(drw = wlr_renderer_autocreate(backend)))
@@ -2655,6 +2647,12 @@ main(int argc, char *argv[])
 	if (!wlr_backend_start(backend))
 		die("cannot start backend");
 	setenv("WAYLAND_DISPLAY", sock, 1);
+	snprintf(ctlpath, sizeof(ctlpath), "%s/moonchild-%s", getenv("XDG_RUNTIME_DIR"), sock);
+	unlink(ctlpath); /* a crashed session's */
+	if (mkfifo(ctlpath, 0600) < 0 || (c = open(ctlpath, O_RDWR | O_NONBLOCK | O_CLOEXEC)) < 0
+			|| !(srcs[LENGTH(sigs)] = wl_event_loop_add_fd(loop, c, WL_EVENT_READABLE, onctl, NULL)))
+		die("cannot make $MOONCHILD");
+	setenv("MOONCHILD", ctlpath, 1);
 	setenv("XDG_CURRENT_DESKTOP", "moonchild", 0);
 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 	for (i = 0; autostart[i]; i++)
@@ -2674,8 +2672,9 @@ main(int argc, char *argv[])
 	wl_list_remove(&gpulost.link);
 	wlr_allocator_destroy(alloc);
 	wlr_renderer_destroy(drw);
-	wl_event_source_remove(sigsrc);
-	close(sigfd);
+	for (i = 0; i < LENGTH(srcs); i++)
+		wl_event_source_remove(srcs[i]);
+	unlink(ctlpath);
 	if (drawsrc)
 		wl_event_source_remove(drawsrc);
 	wl_display_destroy(dpy);

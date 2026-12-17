@@ -79,7 +79,7 @@ check "the test client builds" cc -std=c11 -Wall -Wextra -Wno-unused-parameter -
 [ $fail -eq 0 ] || exit 1
 
 echo "# starting moonchild headless"
-# under another name: pkill -x moonchild, from the real session's swayidle or bar, can't reach it
+# under another name: an older session's pkill -x moonchild (swayidle's, a bar's) can't reach it
 mv "$t/build/moonchild" "$t/build/mctest"
 env -i PATH="$PATH" HOME="$t" XDG_RUNTIME_DIR="$t/run" WLR_BACKENDS=headless WLR_RENDERER=pixman \
 	WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 \
@@ -89,6 +89,8 @@ mc=$!
 pids="$pids $mc"
 soon test -S "$t/run/wayland-0"
 sock=wayland-0
+check "makes \$MOONCHILD, a FIFO" test -p "$t/run/moonchild-$sock"
+mctl() { echo "$*" >> "$t/run/moonchild-$sock"; }
 
 check "starts and takes clients" soon talks
 check "offers four workspaces" lines '^ws ' 4
@@ -100,18 +102,18 @@ check "it fills the output" soon lastline "$t/a" "size 1280 720"
 cbg window b > "$t/b"; wb=$bgpid
 check "a second window takes focus" soon has "top b active shown"
 check "the first loses it" has "top a shown"
-env kill -s RTMIN+21 "$mc"
-check "SIGRTMIN+21 splits them side by side" soon lastline "$t/a" "size 636 716"
+mctl beside
+check "beside splits them side by side" soon lastline "$t/a" "size 636 716"
 check "both halves" soon lastline "$t/b" "size 636 716"
-env kill -s RTMIN+22 "$mc"
-check "SIGRTMIN+22 one above the other" soon lastline "$t/a" "size 1276 356"
-env kill -s RTMIN+22 "$mc"
+mctl below
+check "below one above the other" soon lastline "$t/a" "size 1276 356"
+mctl below
 check "and again unsplits them" soon lastline "$t/a" "size 1280 720"
 cbg window h > "$t/h"; wh=$bgpid
 soon has "top h active shown"
-env kill -s RTMIN+21 "$mc"
+mctl beside
 check "a hidden window takes a half's size too, for the switcher" soon lastline "$t/a" "size 636 716"
-env kill -s RTMIN+21 "$mc"
+mctl beside
 check "and the whole again when unsplit" soon lastline "$t/a" "size 1280 720"
 kill "$wh"
 soon hasnt "top h"
@@ -148,17 +150,17 @@ c act x > /dev/null
 cbg window w > /dev/null; wins="$wins $bgpid"
 soon has "top w active shown"
 check "a new window opens after the focused one, in taskbars too" soon order xwyz
-env kill -s RTMIN+24 "$mc"
-check "SIGRTMIN+24 moves the focused window a place later, in taskbars too" soon order xywz
-env kill -s RTMIN+23 "$mc"
-env kill -s RTMIN+23 "$mc"
-check "SIGRTMIN+23 a place earlier" soon order wxyz
+mctl later
+check "later moves the focused window a place later, in taskbars too" soon order xywz
+mctl earlier
+mctl earlier
+check "earlier a place earlier" soon order wxyz
 check "still focused" has "top w active shown"
-env kill -s RTMIN+25 -q $((4 * 256 + 1)) "$mc"
-check "SIGRTMIN+25 queued with 4 * 256 + 1 moves the window at place 4 to place 1" soon order zwxy
+mctl move 4 1
+check "move 4 1 moves the window at place 4 to place 1" soon order zwxy
 check "leaving the focus be" has "top w active shown"
-env kill -s RTMIN+25 -q $((1 * 256 + 3)) "$mc"
-check "and with 1 * 256 + 3 back to place 3" soon order wxzy
+mctl move 1 3
+check "and move 1 3 back to place 3" soon order wxzy
 for w in $wins; do kill "$w"; done
 c ws 1 > /dev/null
 soon has "top a active shown"
@@ -171,29 +173,30 @@ check "a taskbar can close a window" soon grep -qx closed "$t/b"
 check "and the client goes" soon dead "$wb"
 check "its entry goes" soon hasnt "top b shown"
 
-env kill -s RTMIN+13 "$mc"
-check "SIGRTMIN+13 moves the window to workspace 3" soon offscreen a
+mctl send 3
+check "send 3 moves the window to workspace 3" soon offscreen a
 check "without following it" has "ws 1 active"
 c ws 3 > /dev/null
 soon has "top a active shown fullscreen"
-env kill -s RTMIN+1 "$mc"
-check "SIGRTMIN+1 moves it back to 1 and follows it" soon has "ws 1 active"
+mctl follow 1
+check "follow 1 moves it back to 1 and follows it" soon has "ws 1 active"
 check "still active" soon has "top a active shown fullscreen"
 
 cbg lock 3 > "$t/lock"
 check "a locker can lock" soon grep -qx locked "$t/lock"
-kill -USR2 "$mc"
+mctl quit
 sleep 0.5
-check "SIGUSR2 can't quit it while locked" alive "$mc"
+check "quit can't quit it while locked" alive "$mc"
 c ws 3 > /dev/null 2>&1
 check "taskbars can't switch workspace while locked" has "ws 1 active"
-env kill -s RTMIN+13 "$mc"
+mctl send 3
 check "the locker can unlock" soon grep -qx unlocked "$t/lock"
-check "nor did SIGRTMIN move windows while locked" soon has "top a active shown fullscreen"
+check "nor did send move windows while locked" soon has "top a active shown fullscreen"
 
-kill -USR2 "$mc"
-check "SIGUSR2 quits it once unlocked" soon dead "$mc"
+mctl quit
+check "quit quits it once unlocked" soon dead "$mc"
 alive "$mc" || { wait "$mc"; check "with status 0" [ $? -eq 0 ]; }
+check "and removes \$MOONCHILD" [ ! -e "$t/run/moonchild-$sock" ]
 
 if grep -qE 'ERROR: (Address|Leak)Sanitizer|runtime error|ptrace appears to be blocked' "$t/log"; then
 	no "no sanitizer errors"
