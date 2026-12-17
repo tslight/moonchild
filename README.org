@@ -51,11 +51,12 @@ Taskbars list windows in her order, the one Mod+H and Mod+L step through: a
 new window opens after the focused one, and when windows move she announces
 them to taskbars again, in their new order.
 
-A taskbar resting on an app's icon gets a preview of its window beside it,
-hidden windows included, by setting that icon's rectangle
-(wlr-foreign-toplevel's =set_rectangle=) while the pointer is on it; the
-pointer leaving it or an empty one hides it. Rectangles away from the pointer,
-which other taskbars set for every icon, show nothing.
+A taskbar resting on an app's icon gets a preview of its window beside it, to
+the right, or the left if there's no room, hidden windows included, by
+setting that icon's rectangle (wlr-foreign-toplevel's =set_rectangle=) while
+the pointer is on it; the pointer leaving it or an empty one hides it.
+Rectangles away from the pointer, which other taskbars set for every icon,
+show nothing.
 
 #+begin_src sh
   pkill -RTMIN+2 -x moonchild   # this window to workspace 2, and go there

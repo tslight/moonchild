@@ -128,11 +128,11 @@ check "an exclusive zone shrinks the windows" soon lastline "$t/a" "size 1232 72
 kill "$bar"
 check "and its going gives the space back" soon lastline "$t/a" "size 1280 720"
 
-# the pointer's somewhere on screen: a whole screen's rectangle is under it, the preview at the right
-check "no preview before a taskbar asks" none "1000,270 280x180" "$purple"
+# the pointer's somewhere on screen: a whole screen's rectangle is under it, no room beside it: the preview at the left
+check "no preview before a taskbar asks" none "0,270 280x180" "$purple"
 cbg preview b 2 0 0 1280 720; pv=$bgpid
-check "a taskbar's hovered window, hidden, is previewed beside its icon" soon some "1000,270 280x180" "$purple"
-check "an empty rectangle hides it" soon none "1000,270 280x180" "$purple"
+check "a taskbar's hovered window, hidden, is previewed beside its icon" soon some "0,270 280x180" "$purple"
+check "an empty rectangle hides it" soon none "0,270 280x180" "$purple"
 check "while the taskbar is still there" alive "$pv"
 cbg preview b 2 0 0 1 1; pv=$bgpid
 sleep 1

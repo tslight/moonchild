@@ -95,7 +95,7 @@ struct Client {
 	Client *parent; /* set for a dialog: floats over its parent */
 	int ws;         /* likewise */
 	struct wlr_foreign_toplevel_handle_v1 *ftl; /* for taskbars, while mapped */
-	struct wl_listener map, unmap, commit, ack, destroy, fullscreen_req,
+	struct wl_listener map, unmap, commit, configure, destroy, fullscreen_req,
 		maximize_req, appid, title, deco_mode, deco_destroy,
 		ftl_activate, ftl_close, ftl_fullscreen, ftl_rect;
 };
@@ -381,16 +381,23 @@ framedone(struct wlr_surface *s, int sx, int sy, void *data)
 	wlr_surface_send_frame_done(s, data);
 }
 
-/* hidden windows get no frames: one once they take a configure lets them draw it, for the switcher */
+/* hidden windows get no frames: one after each configure lets them draw it, for the switcher */
 static void
-acknotify(struct wl_listener *l, void *data)
+hiddenframe(void *data)
 {
-	Client *c = wl_container_of(l, c, ack);
+	Client *c = data;
 	struct timespec now;
 
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	if (!c->scene->node.enabled && c->xdg->base->surface->mapped)
-		wlr_surface_for_each_surface(c->xdg->base->surface, framedone, &now);
+	wlr_surface_for_each_surface(c->xdg->base->surface, framedone, &now);
+}
+
+static void
+configurenotify(struct wl_listener *l, void *data)
+{
+	Client *c = wl_container_of(l, c, configure);
+	if (!c->scene->node.enabled && c->xdg->base->surface->mapped) /* idle: once the configure is sent */
+		wl_event_loop_add_idle(loop, hiddenframe, c);
 }
 
 static void
@@ -700,8 +707,6 @@ ftldestroy(Client *c)
 	wl_list_remove(&c->ftl_fullscreen.link);
 	wl_list_remove(&c->ftl_rect.link);
 	wlr_foreign_toplevel_handle_v1_destroy(c->ftl);
-	if (previewc == c)
-		previewc = NULL;
 	c->ftl = NULL;
 }
 
@@ -772,6 +777,8 @@ unmapnotify(struct wl_listener *l, void *data)
 	c->mon = NULL;
 	if (activec == c)
 		activec = NULL;
+	if (previewc == c)
+		previewc = NULL;
 	if (p) {
 		if (root(p) == selclient())
 			focus(p);
@@ -874,7 +881,7 @@ destroynotify(struct wl_listener *l, void *data)
 	wl_list_remove(&c->map.link);
 	wl_list_remove(&c->unmap.link);
 	wl_list_remove(&c->commit.link);
-	wl_list_remove(&c->ack.link);
+	wl_list_remove(&c->configure.link);
 	wl_list_remove(&c->destroy.link);
 	wl_list_remove(&c->fullscreen_req.link);
 	wl_list_remove(&c->maximize_req.link);
@@ -905,7 +912,7 @@ createtoplevel(struct wl_listener *l, void *data)
 	LISTEN(&t->base->surface->events.map, &c->map, mapnotify);
 	LISTEN(&t->base->surface->events.unmap, &c->unmap, unmapnotify);
 	LISTEN(&t->base->surface->events.commit, &c->commit, commitnotify);
-	LISTEN(&t->base->events.ack_configure, &c->ack, acknotify);
+	LISTEN(&t->base->events.configure, &c->configure, configurenotify);
 	LISTEN(&t->events.destroy, &c->destroy, destroynotify);
 	LISTEN(&t->events.request_fullscreen, &c->fullscreen_req, fullscreennotify);
 	LISTEN(&t->events.request_maximize, &c->maximize_req, maximizenotify);
@@ -1334,7 +1341,9 @@ drawswitcher(void)
 		th = MIN(tw * g->height / MAX(1, g->width), m->w.height - 4 * pad);
 		w = tw + 2 * pad;
 		h = th + 2 * pad;
-		x0 = MIN(previewr.x + previewr.width + borderpx, m->m.x + m->m.width - w - borderpx);
+		x0 = previewr.x + previewr.width + w + 2 * borderpx <= m->m.x + m->m.width
+			? previewr.x + previewr.width + borderpx /* else left, on screen */
+			: MAX(previewr.x - w - borderpx, m->m.x + borderpx);
 		y0 = MAX(m->w.y + borderpx, MIN(previewr.y + (previewr.height - h) / 2,
 			m->w.y + m->w.height - h - borderpx));
 	} else {
