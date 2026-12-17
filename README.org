@@ -45,11 +45,15 @@ Bars and scripts drive her with signals, as [[https://github.com/tslight/ivory][
 | SIGRTMIN+23             | moves the focused window a place earlier               |
 | SIGRTMIN+24             | moves the focused window a place later                 |
 
-The realtime ones are ignored while locked.
+The realtime ones are ignored while locked, and the others from SIGRTMIN+1 to
++24 always, so a stray one doesn't end the session.
 
 Taskbars list windows in her order, the one Mod+H and Mod+L step through: a
 new window opens after the focused one, and when windows move she announces
 them to taskbars again, in their new order.
+
+Switching to another VT and back keeps each monitor's workspaces, splits and
+windows where they were.
 
 A taskbar resting on an app's icon gets a preview of its window beside it, to
 the right, or the left if there's no room, hidden windows included, by
@@ -72,6 +76,7 @@ builds moonchild with the address and undefined behaviour sanitizers, with
 nothing autostarted, and runs it headless in a private runtime folder. A small
 Wayland client then drives it the way bars and lockers do: workspaces, focus,
 fullscreen, closing windows, a bar's reserved space, previews, and locking;
-the signals above move and split windows. Nothing
-touches your session. CI runs the same tests, and ivory's, before any package
+the signals above move and split windows. Nothing touches your session, and it
+runs under another name, so your session's =pkill -x moonchild= (swayidle's, a
+bar's) can't reach it. CI runs the same tests, and ivory's, before any package
 is published.

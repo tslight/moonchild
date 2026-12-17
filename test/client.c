@@ -334,18 +334,15 @@ main(int argc, char *argv[])
 		ext_workspace_handle_v1_activate(wss[i].h);
 		ext_workspace_manager_v1_commit(wsmgr);
 		wl_display_roundtrip(dpy);
-		state();
 	} else if (!strcmp(argv[1], "act") && argc > 2) {
 		zwlr_foreign_toplevel_handle_v1_activate(findtl(argv[2])->h, seat);
 		wl_display_roundtrip(dpy);
-		state();
 	} else if (!strcmp(argv[1], "close") && argc > 2) {
 		zwlr_foreign_toplevel_handle_v1_close(findtl(argv[2])->h);
 		wl_display_roundtrip(dpy);
 	} else if (!strcmp(argv[1], "fs") && argc > 2) {
 		zwlr_foreign_toplevel_handle_v1_set_fullscreen(findtl(argv[2])->h, NULL);
 		wl_display_roundtrip(dpy);
-		state();
 	} else if (!strcmp(argv[1], "window") && argc > 2) {
 		s = wl_compositor_create_surface(comp);
 		xs = xdg_wm_base_get_xdg_surface(wm, s);

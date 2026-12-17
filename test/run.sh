@@ -79,10 +79,12 @@ check "the test client builds" cc -std=c11 -Wall -Wextra -Wno-unused-parameter -
 [ $fail -eq 0 ] || exit 1
 
 echo "# starting moonchild headless"
+# under another name: pkill -x moonchild, from the real session's swayidle or bar, can't reach it
+mv "$t/build/moonchild" "$t/build/mctest"
 env -i PATH="$PATH" HOME="$t" XDG_RUNTIME_DIR="$t/run" WLR_BACKENDS=headless WLR_RENDERER=pixman \
 	WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 \
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 UBSAN_OPTIONS=print_stacktrace=1 \
-	"$t/build/moonchild" > "$t/log" 2>&1 &
+	"$t/build/mctest" > "$t/log" 2>&1 &
 mc=$!
 pids="$pids $mc"
 soon test -S "$t/run/wayland-0"

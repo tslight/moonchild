@@ -128,7 +128,6 @@ static void focusstep(const Arg *arg);
 static void killclient(const Arg *arg);
 static void menu(const Arg *arg);
 static void movestep(const Arg *arg);
-static void quit(const Arg *arg);
 static void spawn(const Arg *arg);
 static void launch(const Arg *arg);
 static void tag(const Arg *arg);
@@ -145,7 +144,8 @@ static void wsstep(const Arg *arg);
 
 struct Monitor {
 	struct wl_list link;
-	struct wlr_output *output;
+	struct wlr_output *output; /* NULL while parked */
+	char name[64];
 	struct wlr_box m, w; /* whole monitor, window area (logical) */
 	int ws, prevws;
 	Client *cur[NWS]; /* visible client per workspace */
@@ -169,7 +169,7 @@ static Client *warped;      /* focused when the pointer was last brought along *
 static double edgex, edgey; /* pointer pushed past the layout's edges */
 static uint32_t edgetime;   /* when it last moved */
 static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
-static struct wl_event_source *srcs[LENGTH(sigs) + 2 * NWS + 4]; /* removed at exit */
+static struct wl_event_source *srcs[LENGTH(sigs) + 24]; /* removed at exit; all of RTMIN+1..24, else one kills */
 _Static_assert(NWS <= 10, "the signals number workspaces up to 10");
 static struct wlr_backend *backend;
 static struct wlr_session *session;
@@ -214,6 +214,7 @@ static int asleep;              /* displays off */
 static int lockpending;         /* locked not yet sent */
 static struct wlr_idle_notifier_v1 *idle;
 static struct wlr_idle_inhibit_manager_v1 *inhibitmgr;
+static struct wl_list parked; /* monitors gone with the session to another VT, windows and all */
 static struct wl_listener statics[32]; /* removed at exit: wlroots asserts on leftovers */
 static int nstatics;
 static uint32_t cyclemods, keymods;
@@ -333,25 +334,28 @@ visible(Client *c)
 }
 
 static struct wlr_box
-clientbox(Client *c)
+halfbox(Monitor *m, int ws, int h)
 {
-	Client *r = root(c);
-	Monitor *m = r->mon;
 	struct wlr_box b = m->w;
-	int h, below, *pos, *len, first;
+	int below = m->split[ws] == 2, *pos, *len, first;
 
-	if (r->xdg->scheduled.fullscreen)
-		return m->m;
-	if (!(h = half(r)))
+	if (!h)
 		return b;
-	below = m->split[r->ws] == 2;
 	pos = below ? &b.y : &b.x;
 	len = below ? &b.height : &b.width;
-	first = *len * (500 + m->ratio[r->ws]) / 1000;
+	first = *len * (500 + m->ratio[ws]) / 1000;
 	*pos += h == 1 ? 0 : first;
 	*len = h == 1 ? first : *len - first;
 	return (struct wlr_box){ b.x + borderpx, b.y + borderpx,
 		b.width - 2 * borderpx, b.height - 2 * borderpx };
+}
+
+static struct wlr_box
+clientbox(Client *c)
+{
+	Client *r = root(c);
+
+	return r->xdg->scheduled.fullscreen ? r->mon->m : halfbox(r->mon, r->ws, half(r));
 }
 
 /* each of these sends a configure, so only call them on a change */
@@ -483,7 +487,7 @@ arrange(Monitor *m)
 	Client *c;
 	int v, i;
 
-	if (!m)
+	if (!m || !m->output)
 		return;
 	for (i = 0; i < NWS; i++)
 		wlr_ext_workspace_handle_v1_set_active(m->wsh[i], i == m->ws);
@@ -496,7 +500,9 @@ arrange(Monitor *m)
 			layers[c->xdg->scheduled.fullscreen ? LyrFS : LyrTile]);
 		b = clientbox(c);
 		g = &c->xdg->base->geometry;
-		if (v || !m->split[c->ws]) /* hidden halves wait until shown */
+		if (!v && m->split[c->ws] && !c->xdg->scheduled.fullscreen)
+			b = halfbox(m, c->ws, 1); /* hidden on a split one: a half's size, as the switcher shows */
+		if (v || !resizing)
 			setsize(c, &b);
 		st = wl_container_of(c->scene->children.next, st, link); /* its surfaces, not popups */
 		wlr_scene_subsurface_tree_set_clip(st, m->split[c->ws]
@@ -580,8 +586,9 @@ focus(Client *c)
 
 	if (focuslayer && !exclusive(focuslayer))
 		focuslayer = NULL;
+	if (c && !(c = root(c))->mon->output) /* parked till its monitor's back */
+		return;
 	if (c) {
-		c = root(c);
 		if (c->ws != c->mon->ws) {
 			c->mon->prevws = c->mon->ws;
 			c->mon->ws = c->ws;
@@ -1259,11 +1266,10 @@ candidate(int i)
 static int
 ncandidates(void)
 {
-	Client *c;
 	int n = 0;
 
-	wl_list_for_each(c, &fstack, flink)
-		n += cyclable(c);
+	while (candidate(n))
+		n++;
 	return n;
 }
 
@@ -1484,22 +1490,29 @@ wake(void)
 	return 1;
 }
 
+/* the window or layer surface below a surface's popups and subsurfaces */
+static struct wlr_surface *
+mainsurface(struct wlr_surface *s)
+{
+	struct wlr_xdg_popup *p;
+
+	s = wlr_surface_get_root_surface(s);
+	while ((p = wlr_xdg_popup_try_from_wlr_surface(s)) && p->parent)
+		s = wlr_surface_get_root_surface(p->parent);
+	return s;
+}
+
 /* idle timers stop for an inhibitor on a bar or the like (caffeine), locked or not,
  * or on a window while it can be seen */
 static void
 checkidle(void)
 {
 	struct wlr_idle_inhibitor_v1 *in;
-	struct wlr_surface *s;
-	struct wlr_xdg_popup *p;
 	Client *c;
 	int on = 0;
 
 	wl_list_for_each(in, &inhibitmgr->inhibitors, link) {
-		s = wlr_surface_get_root_surface(in->surface);
-		while ((p = wlr_xdg_popup_try_from_wlr_surface(s)) && p->parent)
-			s = wlr_surface_get_root_surface(p->parent);
-		c = clientfromsurface(s);
+		c = clientfromsurface(mainsurface(in->surface));
 		on |= !c || (!locked && !asleep && root(c)->mon && visible(c));
 	}
 	wlr_idle_notifier_v1_set_inhibited(idle, on);
@@ -1532,21 +1545,20 @@ static void
 focusorspawn(const Arg *arg)
 {
 	const char *const *cmd = arg->v;
-	Client *c, *sel = selclient(), *first = NULL, *next = NULL;
+	Client *c, *sel = selclient(), *first = NULL;
 	int after = 0;
 
-	wl_list_for_each(c, &clients, link) {
+	wl_list_for_each(c, &clients, link) { /* the next after the focused one, else the first */
 		if (!c->mon || !c->xdg->app_id || strcmp(c->xdg->app_id, cmd[0]))
 			continue;
-		if (!first)
+		if (!first || after)
 			first = c;
-		if (after && !next)
-			next = c;
-		if (c == sel)
-			after = 1;
+		if (after)
+			break;
+		after = c == sel;
 	}
 	if (first)
-		focus(next ? next : first);
+		focus(first);
 	else
 		launch(&(Arg){ .v = cmd + 1 });
 }
@@ -1585,7 +1597,7 @@ menu(const Arg *arg)
 	setenv("MENUCOLS", v, 1);
 	snprintf(v, sizeof(v), "%d", MAX(1, selmon->w.height / menucell[1] - 3));
 	setenv("MENULINES", v, 1);
-	launch(arg);
+	spawn(arg); /* the menu scopes what it starts */
 	unsetenv("MENUCOLS");
 	unsetenv("MENULINES");
 }
@@ -1649,12 +1661,11 @@ launch(const Arg *arg)
 	const char *const *cmd = arg->v;
 	const char *argv[64] = { "systemd-run", "--user", "--scope", "--slice=app.slice",
 		"--collect", "--quiet", "--" };
-	const char *dir = getenv("XDG_RUNTIME_DIR");
 	char path[PATH_MAX];
 	size_t n = 7;
 
-	snprintf(path, sizeof(path), "%s/systemd/private", dir ? dir : "");
-	if (!dir || access(path, F_OK)) {
+	snprintf(path, sizeof(path), "%s/systemd/private", getenv("XDG_RUNTIME_DIR")); /* main checked it */
+	if (access(path, F_OK)) {
 		spawn(arg);
 		return;
 	}
@@ -1720,19 +1731,10 @@ togglefullscreen(const Arg *arg)
 static void
 togglesplit(const Arg *arg)
 {
-	Client *c;
-	struct wlr_box b;
-
 	if (!selmon)
 		return;
 	selmon->split[selmon->ws] = selmon->split[selmon->ws] == arg->i ? 0 : arg->i;
 	arrange(selmon);
-	if (!(c = selclient()) || !half(c)) /* unsplit, arrange sized all of them */
-		return;
-	b = clientbox(c); /* the rest take a half's size too, so the switcher shows them so */
-	wl_list_for_each(c, &clients, link)
-		if (c->mon == selmon && c->ws == selmon->ws && !visible(c))
-			setsize(c, &b);
 }
 
 static void
@@ -2072,6 +2074,7 @@ buttonpress(struct wl_listener *l, void *data)
 		if (swallowed & bit) {
 			swallowed &= ~bit;
 			if (resizing) { /* re-enter, so the surface below sets its cursor again */
+				arrange(resizing); /* the hidden halves too */
 				resizing = NULL;
 				wlr_seat_pointer_notify_clear_focus(seat);
 				motionnotify(0);
@@ -2082,7 +2085,7 @@ buttonpress(struct wl_listener *l, void *data)
 		swallowed |= bit;
 		return;
 	} else if (focuslayer && exclusive(focuslayer) && (!(s = surfaceat(cursor->x, cursor->y, &sx, &sy))
-			|| wlr_surface_get_root_surface(s) != focuslayer->ls->surface)) {
+			|| mainsurface(s) != focuslayer->ls->surface)) {
 		swallowed |= bit; /* a click outside a menu closes it and does nothing else */
 		wlr_layer_surface_v1_destroy(focuslayer->ls);
 		return;
@@ -2355,10 +2358,16 @@ outputdestroy(struct wl_listener *l, void *data)
 	wlr_ext_workspace_group_handle_v1_destroy(m->wsgroup);
 	if (!wl_list_empty(&mons))
 		other = wl_container_of(mons.next, other, link);
-	movemon(m, other);
 	if (selmon == m)
 		selmon = other;
-	free(m);
+	if (session && !session->active) { /* wlroots drops outputs for another VT, then makes them anew */
+		m->output = NULL;
+		m->locksurf = NULL;
+		wl_list_insert(&parked, &m->link);
+	} else {
+		movemon(m, other);
+		free(m);
+	}
 	arrange(other);
 	focus(selclient());
 	checklocked();
@@ -2390,7 +2399,15 @@ createmon(struct wl_listener *l, void *data)
 		}
 	wlr_output_state_finish(&state);
 
-	m = ecalloc(1, sizeof(*m));
+	wl_list_for_each(m, &parked, link)
+		if (!strcmp(m->name, o->name))
+			break;
+	if (&m->link == &parked) {
+		m = ecalloc(1, sizeof(*m));
+		snprintf(m->name, sizeof(m->name), "%s", o->name);
+	} else {
+		wl_list_remove(&m->link);
+	}
 	m->output = o;
 	o->data = m;
 	m->lockwait = lockpending;
@@ -2414,6 +2431,23 @@ createmon(struct wl_listener *l, void *data)
 	movemon(NULL, m);
 	lo = wlr_output_layout_add_auto(output_layout, o);
 	wlr_scene_output_layout_add_output(scene_layout, lo, wlr_scene_output_create(scene, o));
+	wake(); /* lit, as are the rest */
+	focus(selclient());
+}
+
+static void
+sessionactive(struct wl_listener *l, void *data)
+{
+	Monitor *m, *tmp;
+
+	if (!session->active) /* back: wlroots has made the outputs there are now */
+		return;
+	wl_list_for_each_safe(m, tmp, &parked, link) { /* gone while away */
+		wl_list_remove(&m->link);
+		movemon(m, selmon);
+		free(m);
+	}
+	arrange(selmon);
 	focus(selclient());
 }
 
@@ -2450,8 +2484,7 @@ setup(void)
 		die("cannot create display");
 	loop = wl_display_get_event_loop(dpy);
 	for (i = 0, j = -(int)LENGTH(sigs); i < (int)LENGTH(srcs); i++, j++)
-		if (!(srcs[i] = wl_event_loop_add_signal(loop, j < 0 ? sigs[i] : j >= 2 * NWS ? SIGRTMIN + 21 + j - 2 * NWS
-				: SIGRTMIN + 1 + j % NWS + j / NWS * 10, onsignal, NULL)))
+		if (!(srcs[i] = wl_event_loop_add_signal(loop, j < 0 ? sigs[i] : SIGRTMIN + 1 + j, onsignal, NULL)))
 			die("cannot handle signals");
 	if (!(backend = wlr_backend_autocreate(loop, &session)))
 		die("cannot create backend");
@@ -2474,6 +2507,7 @@ setup(void)
 	output_layout = wlr_output_layout_create(dpy);
 	scene_layout = wlr_scene_attach_output_layout(scene, output_layout);
 	wl_list_init(&mons);
+	wl_list_init(&parked);
 	wl_list_init(&clients);
 	wl_list_init(&fstack);
 	wl_list_init(&dialogs);
@@ -2482,6 +2516,8 @@ setup(void)
 	wsmgr = wlr_ext_workspace_manager_v1_create(dpy, 1);
 	LISTEN_STATIC(&wsmgr->events.commit, wscommit);
 	LISTEN_STATIC(&backend->events.new_output, createmon);
+	if (session) /* after the backend's own, which makes the outputs again */
+		LISTEN_STATIC(&session->events.active, sessionactive);
 	LISTEN_STATIC(&output_layout->events.change, updatemons);
 
 	compositor = wlr_compositor_create(dpy, 6, drw);
