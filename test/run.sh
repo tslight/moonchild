@@ -154,6 +154,11 @@ env kill -s RTMIN+23 "$mc"
 env kill -s RTMIN+23 "$mc"
 check "SIGRTMIN+23 a place earlier" soon order wxyz
 check "still focused" has "top w active shown"
+env kill -s RTMIN+25 -q $((4 * 256 + 1)) "$mc"
+check "SIGRTMIN+25 queued with 4 * 256 + 1 moves the window at place 4 to place 1" soon order zwxy
+check "leaving the focus be" has "top w active shown"
+env kill -s RTMIN+25 -q $((1 * 256 + 3)) "$mc"
+check "and with 1 * 256 + 3 back to place 3" soon order wxzy
 for w in $wins; do kill "$w"; done
 c ws 1 > /dev/null
 soon has "top a active shown"

@@ -1,0 +1,388 @@
+.TH MOONCHILD 1 2026-12-17 moonchild "General Commands Manual"
+.SH NAME
+moonchild \- a small monocle Wayland compositor
+.SH SYNOPSIS
+.B moonchild
+.RB [ \-dv ]
+.RB [ \-s
+.IR command ]
+.SH DESCRIPTION
+.B moonchild
+is a Wayland compositor built on wlroots.
+Each monitor shows one window at a time, filling the space a bar leaves
+free, or, split, two windows side by side or one above the other.
+The windows of a workspace form a strip, in the order they were opened:
+stepping moves along the strip, and a new window opens after the focused one.
+.PP
+Every monitor has four workspaces of its own.
+A workspace remembers the window it last showed, and whether and how it is
+split.
+.PP
+Dialogs float in the middle of their parent window, no bigger than it.
+Windows get no title bars: moonchild asks clients not to draw their own
+decorations either, and draws none.
+.PP
+It has no bar or menus of its own.
+.BR ivory (1)
+is its bar, and
+.BR ivory\-menu (1)
+its launcher, clipboard and power menus; both are started from the
+autostart list in
+.IR config.h .
+.SH OPTIONS
+.TP
+.BI \-s " command"
+Run
+.I command
+with
+.B /bin/sh \-c
+once started, after the autostart list.
+.TP
+.B \-d
+Log wlroots' debug messages to standard error.
+.TP
+.B \-v
+Print the version and exit.
+.SH KEY BINDINGS
+.B Mod
+is the logo key.
+These are the defaults from
+.IR config.h .
+Bindings match the unshifted key, so
+.B Mod+Shift+3
+is the 3 key, whatever the layout prints on it.
+.SS Windows
+.TP
+.B Mod+l\fR, \fBMod+h
+Focus the next or previous window on the workspace, wrapping at the ends.
+.TP
+.B Mod+Ctrl+l\fR, \fBMod+Ctrl+h
+Move the focused window a place later or earlier in the strip.
+.TP
+.B Mod+q
+Close the focused window, or its newest dialog.
+.TP
+.B Mod+f
+Toggle fullscreen.
+.TP
+.B Mod+s
+Split the workspace side by side, or unsplit it.
+.TP
+.B Mod+Ctrl+s
+Split the workspace one above the other, or unsplit it.
+.TP
+.B Mod+Left\fR, \fBMod+Right\fR, \fBMod+Up\fR, \fBMod+Down
+Move the divider of a split workspace by 5%.
+.SS Workspaces
+.TP
+.B Mod+j\fR, \fBMod+k
+Go to the next or previous workspace, wrapping.
+.TP
+.B Mod+Ctrl+j\fR, \fBMod+Ctrl+k
+Move the focused window to the next or previous workspace, and follow it.
+.TP
+.B Mod+1 \fR... \fBMod+4
+Go to that workspace, or, from it, back to the one before.
+.TP
+.B Mod+Ctrl+1 \fR... \fBMod+Ctrl+4
+Move the focused window to that workspace, and follow it.
+.TP
+.B Mod+Tab
+Go back to the previous workspace.
+.SS Window switcher
+A row of thumbnails of the windows, most recently used first.
+Holding the modifier keeps it open and each press steps on;
+releasing the modifier picks the highlighted window.
+Shift steps backwards.
+.TP
+.B Ctrl+Escape
+The windows on this workspace.
+.TP
+.B Alt+Escape
+The focused app's windows, on every workspace.
+.TP
+.B Mod+Escape
+Every window.
+.SS Apps
+.TP
+.B Mod+t\fR, \fBMod+e\fR, \fBMod+w
+Focus foot, Emacs or LibreWolf: the next of its windows after the focused
+one, else the first; launch it if none is open.
+.TP
+.B Mod+Ctrl+t\fR, \fBMod+Ctrl+e\fR, \fBMod+Ctrl+w
+Launch another foot, Emacs or LibreWolf.
+.TP
+.B Mod+space
+The launcher.
+.TP
+.B Mod+v
+The clipboard history.
+.TP
+.B Mod+Ctrl+BackSpace
+The power menu: lock, caffeine, quit, log out, suspend, reboot, power off.
+.SS Session
+.TP
+.B Mod+Alt+l
+Lock the screen.
+.TP
+.B Mod+c
+Toggle caffeine in
+.BR ivory (1):
+no idle dimming, locking or suspending.
+.TP
+.B Mod+Shift+p
+Turn the displays off.
+Any input turns them on again, and does nothing else.
+.TP
+.B Ctrl+Alt+BackSpace
+Quit, unless the screen is locked.
+.TP
+.B Ctrl+Alt+F1 \fR... \fBCtrl+Alt+F12
+Switch virtual terminal.
+Each monitor's workspaces, splits and windows are kept for the return.
+.SS Screenshots
+Saved to
+.IR $XDG_PICTURES_DIR/scrot/ ,
+or
+.I ~/img/scrot/
+without it, named by the date and time, and copied to the clipboard.
+.TP
+.B Print\fR, \fBMod+Shift+3
+The whole screen.
+.TP
+.B Mod+Shift+4
+A region, chosen with the pointer.
+.SS Media keys
+The volume, microphone mute, screen brightness and keyboard backlight keys,
+through
+.BR wpctl (1)
+and
+.BR brightnessctl (1).
+They also work on the lock screen.
+.SH POINTER AND TOUCHPAD
+.TP
+Clicking
+Focuses the window clicked.
+On a split workspace the half under the pointer is focused as the pointer
+moves over it.
+Clicking outside a menu that holds the keyboard closes the menu, and the
+click goes no further.
+.TP
+Dragging the divider
+Between the halves of a split, resizes them.
+.TP
+Pushing past an edge
+Moving the pointer on past the left or right edge of the screen steps to the
+previous or next window; past the top or bottom, to the previous or next
+workspace.
+The pointer comes in again from the opposite edge.
+A pause of a quarter of a second forgets the push.
+.TP
+Swiping
+Three fingers left or right step through the windows, up or down through the
+workspaces; the content follows the fingers.
+Other gestures go to the window under the pointer.
+.PP
+Touchpads use natural scrolling and disable themselves while typing; tapping
+doesn't click.
+.SH SIGNALS
+Bars and scripts drive moonchild with signals, sent for example with
+.BR pkill (1):
+.PP
+.EX
+pkill \-RTMIN+2 \-x moonchild   # this window to workspace 2, and go there
+.EE
+.TP
+.B SIGUSR1
+Turn the displays off; any input wakes them.
+.TP
+.B SIGUSR2
+Quit, with status 0.
+Ignored while the screen is locked.
+.TP
+.BR SIGINT ", " SIGTERM ", " SIGHUP
+Quit, with status 1.
+.TP
+.BI SIGRTMIN+ n
+Move the focused window to workspace
+.IR n ,
+from 1, and follow it.
+.TP
+.BI SIGRTMIN+10+ n
+Move the focused window to workspace
+.IR n ,
+staying put.
+.TP
+.B SIGRTMIN+21
+Toggle the split side by side.
+.TP
+.B SIGRTMIN+22
+Toggle the split one above the other.
+.TP
+.B SIGRTMIN+23
+Move the focused window a place earlier.
+.TP
+.B SIGRTMIN+24
+Move the focused window a place later.
+.TP
+.B SIGRTMIN+25
+Queued with a value
+.IR f "\~\(mu\~256\~+\~" t ,
+for example with
+.BR "pkill \-q" ,
+move the window at place
+.I f
+on the workspace to place
+.IR t ,
+counting from 1.
+The focus stays where it is: this is how
+.BR ivory (1)
+drags an app.
+Without a value it does nothing.
+.PP
+The realtime signals act on the monitor under the pointer, and are ignored
+while the screen is locked.
+The other realtime signals from
+.B SIGRTMIN+1
+to
+.B SIGRTMIN+25
+are always ignored, so a stray one doesn't end the session.
+.SH TASKBARS
+moonchild offers
+.B wlr\-foreign\-toplevel\-management
+and
+.B ext\-workspace\-v1
+to bars.
+.PP
+A taskbar lists the windows on the workspace its output shows, in the strip's
+order.
+When windows move, moonchild announces them again, in their new order.
+.PP
+A taskbar that sets an icon's rectangle
+.RB ( set_rectangle )
+while the pointer is on it gets a preview of that window beside the icon:
+to the right, or to the left when there's no room.
+The pointer leaving the rectangle, or an empty rectangle, hides it.
+Rectangles away from the pointer, which other taskbars set for every icon,
+show nothing.
+The focused window is never previewed.
+.SH LOCKING AND IDLE
+moonchild supports
+.BR ext\-session\-lock\-v1 ,
+used by lockers such as
+.BR waylock (1).
+While locked, only the bindings marked
+.B LOCKED
+in
+.I config.h
+work (by default the lock key and the media keys), and neither the keyboard
+nor
+.B SIGUSR2
+can quit it.
+A locker that crashes leaves the screen locked.
+.PP
+Idle is reported through
+.BR ext\-idle\-notify\-v1 ,
+for
+.BR swayidle (1).
+An idle inhibitor holds it off only while its window can be seen, or when it
+belongs to a bar or another layer surface, as ivory's caffeine does.
+.SH OUTPUTS
+Each monitor's scale is guessed from its size, at about 120 dpi per unit,
+rounded to a quarter, from 1 to 3, unless a rule in
+.I config.h
+names it.
+Screens that report an aspect ratio instead of a size get 1.
+.PP
+A monitor that goes takes its windows to another.
+.SH LAUNCHING
+Apps started from bindings get a systemd scope of their own in the user
+manager's
+.BR app.slice ,
+as on other desktops, so
+.BR systemd\-oomd (8)
+can stop the app using too much memory without ending the session.
+Without a user manager they are started directly.
+.SH CONFIGURATION
+moonchild is configured by editing
+.I config.h
+and rebuilding.
+It holds the colours, border width, switcher size, workspace names,
+monitor scales, keyboard layout and repeat rate, touchpad settings, swipe
+gestures, key bindings and the autostart list.
+.PP
+The autostart list starts ivory, the clipboard history, wlsunset and
+swayidle, which dims the screen after 90 seconds, turns it off after 3
+minutes, locks after 5 and suspends after 15.
+.SH ENVIRONMENT
+.TP
+.B XDG_RUNTIME_DIR
+Required: where the Wayland socket is made.
+.TP
+.B WAYLAND_DISPLAY
+Set for the apps moonchild starts.
+.TP
+.B XDG_CURRENT_DESKTOP
+Set to
+.B moonchild
+for the apps it starts, unless already set.
+.BR ivory (1)
+and
+.BR ivory\-menu (1)
+check it.
+.TP
+.BR XKB_DEFAULT_LAYOUT ", " XKB_DEFAULT_MODEL ", " XKB_DEFAULT_VARIANT ", " XKB_DEFAULT_OPTIONS
+Used for whatever the keyboard settings in
+.I config.h
+leave out.
+.TP
+.B XDG_PICTURES_DIR
+Where screenshots go, in a
+.I scrot
+folder.
+.TP
+.BR WLR_BACKENDS ", " WLR_RENDERER ", ..."
+wlroots' own settings, for example to run headless or nested.
+.SH FILES
+.TP
+.I /usr/share/wayland\-sessions/moonchild.desktop
+The session entry for display managers.
+.SH EXIT STATUS
+0 when quit from the power menu,
+.BR SIGUSR2 ,
+or
+.BR Ctrl+Alt+BackSpace ;
+1 when ended by another signal or an error.
+.SH EXAMPLES
+Start it from a virtual terminal:
+.PP
+.EX
+moonchild
+.EE
+.PP
+Start it with a terminal open:
+.PP
+.EX
+moonchild \-s foot
+.EE
+.PP
+Move the focused window to workspace 3 without following it:
+.PP
+.EX
+pkill \-RTMIN+13 \-x moonchild
+.EE
+.PP
+Move the fourth window on the workspace to the front:
+.PP
+.EX
+pkill \-RTMIN+25 \-q $((4 * 256 + 1)) \-x moonchild
+.EE
+.SH SEE ALSO
+.BR ivory (1),
+.BR ivory\-menu (1),
+.BR fuzzel (1),
+.BR swayidle (1),
+.BR waylock (1),
+.BR foot (1),
+.BR grim (1),
+.BR slurp (1)

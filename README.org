@@ -44,9 +44,14 @@ Bars and scripts drive her with signals, as [[https://github.com/tslight/ivory][
 | SIGRTMIN+22             | toggles the split one above the other                  |
 | SIGRTMIN+23             | moves the focused window a place earlier               |
 | SIGRTMIN+24             | moves the focused window a place later                 |
+| SIGRTMIN+25             | moves the window at place f to place t, see below      |
 
 The realtime ones are ignored while locked, and the others from SIGRTMIN+1 to
-+24 always, so a stray one doesn't end the session.
++25 always, so a stray one doesn't end the session.
+
+SIGRTMIN+25 needs a value, f × 256 + t, queued with it (=pkill -q=), places
+counting from 1 along the workspace; the focus stays where it is. That's how
+Ivory drags an app without focusing it.
 
 Taskbars list windows in her order, the one Mod+H and Mod+L step through: a
 new window opens after the focused one, and when windows move she announces
@@ -64,7 +69,14 @@ show nothing.
 
 #+begin_src sh
   pkill -RTMIN+2 -x moonchild   # this window to workspace 2, and go there
+  pkill -RTMIN+25 -q $((4 * 256 + 1)) -x moonchild   # the 4th window first
 #+end_src
+
+* Manual
+
+=man moonchild= has all of it: the keybindings, pointer and touchpad,
+signals, locking and idle, and what's set in =config.h=. =make install= puts it
+there; =man -l moonchild.1= reads it before then.
 
 * Testing
 

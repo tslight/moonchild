@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/signalfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -169,7 +170,8 @@ static Client *warped;      /* focused when the pointer was last brought along *
 static double edgex, edgey; /* pointer pushed past the layout's edges */
 static uint32_t edgetime;   /* when it last moved */
 static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
-static struct wl_event_source *srcs[LENGTH(sigs) + 24]; /* removed at exit; all of RTMIN+1..24, else one kills */
+static struct wl_event_source *sigsrc; /* sigs and all of RTMIN+1..25, else one kills */
+static int sigfd;
 _Static_assert(NWS <= 10, "the signals number workspaces up to 10");
 static struct wlr_backend *backend;
 static struct wlr_session *session;
@@ -1602,16 +1604,34 @@ menu(const Arg *arg)
 	unsetenv("MENULINES");
 }
 
+/* the window at place p, from 1, on m's workspace */
+static Client *
+atplace(Monitor *m, int p)
+{
+	Client *c;
+	wl_list_for_each(c, &clients, link)
+		if (c->mon == m && c->ws == m->ws && !--p)
+			return c;
+	return NULL;
+}
+
+/* c takes n's place, the windows between shifting over */
+static void
+moveto(Client *c, Client *n, int later)
+{
+	struct wl_list *from = later ? c->link.next : &c->link; /* the first to move */
+	wl_list_remove(&c->link);
+	wl_list_insert(later ? &n->link : n->link.prev, &c->link);
+	ftlreannounce(from);
+	arrange(c->mon);
+}
+
 static void
 movestep(const Arg *arg)
 {
 	Client *c = selclient(), *n;
-	if (!c || !(n = adjacent(c, arg->i)))
-		return;
-	wl_list_remove(&c->link);
-	wl_list_insert(arg->i > 0 ? &n->link : n->link.prev, &c->link);
-	ftlreannounce(arg->i > 0 ? &n->link : &c->link);
-	arrange(selmon);
+	if (c && (n = adjacent(c, arg->i)))
+		moveto(c, n, arg->i > 0);
 }
 
 /* never while locked. a quit exits 0, anything else (a signal) 1: a login
@@ -1679,11 +1699,13 @@ launch(const Arg *arg)
  * SIGUSR2 quits as quit does, e.g. from the power menu; SIGRTMIN+n moves the
  * focused window to workspace n and follows it, SIGRTMIN+10+n only moves it,
  * SIGRTMIN+21 and +22 toggle the split beside and below, +23 and +24 move the
- * focused window a place earlier and later, all on the monitor under the
- * pointer, e.g. from a taskbar; the rest quit with an error */
-static int
-onsignal(int sig, void *data)
+ * focused window a place earlier and later, +25 queued with from * 256 + to
+ * the window at place from to place to, all on the monitor under the pointer,
+ * e.g. from a taskbar; the rest quit with an error */
+static void
+signalled(int sig, int v)
 {
+	Client *c, *n;
 	Monitor *m;
 
 	if (sig == SIGUSR1)
@@ -1693,17 +1715,29 @@ onsignal(int sig, void *data)
 	else if (sig < SIGRTMIN)
 		wl_display_terminate(dpy);
 	if (sig < SIGRTMIN || locked)
-		return 0;
+		return;
 	if ((m = monat(cursor->x, cursor->y)) && m != selmon) { /* whose bar was clicked */
 		selmon = m;
 		focus(selclient());
 	}
-	if (sig > SIGRTMIN + 22)
+	if (sig == SIGRTMIN + 25) {
+		if (selmon && (c = atplace(selmon, v >> 8)) && (n = atplace(selmon, v & 0xff)) && c != n)
+			moveto(c, n, (v >> 8) < (v & 0xff));
+	} else if (sig > SIGRTMIN + 22)
 		movestep(&(Arg){ .i = sig == SIGRTMIN + 23 ? -1 : +1 });
 	else if (sig > SIGRTMIN + 20)
 		togglesplit(&(Arg){ .i = sig - SIGRTMIN - 20 });
 	else
 		sendto((sig - SIGRTMIN - 1) % 10, sig - SIGRTMIN <= 10);
+}
+
+static int
+onsignal(int fd, uint32_t mask, void *data)
+{
+	struct signalfd_siginfo si;
+
+	while (read(fd, &si, sizeof(si)) == sizeof(si))
+		signalled(si.ssi_signo, si.ssi_int); /* 0 unless queued */
 	return 0;
 }
 
@@ -2478,14 +2512,20 @@ setup(void)
 	struct wlr_xdg_shell *xdg_shell;
 	struct xkb_context *ctx;
 	float col[4];
-	int i, j;
+	sigset_t set;
+	int i;
 
 	if (!(dpy = wl_display_create()))
 		die("cannot create display");
 	loop = wl_display_get_event_loop(dpy);
-	for (i = 0, j = -(int)LENGTH(sigs); i < (int)LENGTH(srcs); i++, j++)
-		if (!(srcs[i] = wl_event_loop_add_signal(loop, j < 0 ? sigs[i] : SIGRTMIN + 1 + j, onsignal, NULL)))
-			die("cannot handle signals");
+	sigemptyset(&set);
+	for (i = 0; i < (int)LENGTH(sigs); i++)
+		sigaddset(&set, sigs[i]);
+	for (i = 1; i <= 25; i++)
+		sigaddset(&set, SIGRTMIN + i);
+	if (sigprocmask(SIG_BLOCK, &set, NULL) || (sigfd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK)) < 0
+			|| !(sigsrc = wl_event_loop_add_fd(loop, sigfd, WL_EVENT_READABLE, onsignal, NULL)))
+		die("cannot handle signals");
 	if (!(backend = wlr_backend_autocreate(loop, &session)))
 		die("cannot create backend");
 	if (!(drw = wlr_renderer_autocreate(backend)))
@@ -2634,8 +2674,8 @@ main(int argc, char *argv[])
 	wl_list_remove(&gpulost.link);
 	wlr_allocator_destroy(alloc);
 	wlr_renderer_destroy(drw);
-	for (i = 0; i < LENGTH(srcs); i++)
-		wl_event_source_remove(srcs[i]);
+	wl_event_source_remove(sigsrc);
+	close(sigfd);
 	if (drawsrc)
 		wl_event_source_remove(drawsrc);
 	wl_display_destroy(dpy);

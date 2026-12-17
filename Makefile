@@ -1,5 +1,6 @@
 VERSION = 0.1
 PREFIX  = /usr/local
+MANPREFIX = $(PREFIX)/share/man
 PKG_CONFIG = pkg-config
 PKGS    = wlroots-0.20 wayland-server xkbcommon libinput
 
@@ -33,9 +34,11 @@ test:
 install: moonchild
 	install -Dm755 moonchild $(DESTDIR)$(PREFIX)/bin/moonchild
 	install -Dm644 moonchild.desktop $(DESTDIR)$(PREFIX)/share/wayland-sessions/moonchild.desktop
+	install -Dm644 moonchild.1 $(DESTDIR)$(MANPREFIX)/man1/moonchild.1
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/moonchild \
-	      $(DESTDIR)$(PREFIX)/share/wayland-sessions/moonchild.desktop
+	      $(DESTDIR)$(PREFIX)/share/wayland-sessions/moonchild.desktop \
+	      $(DESTDIR)$(MANPREFIX)/man1/moonchild.1
 
 .PHONY: all clean test install uninstall
