@@ -29,6 +29,10 @@ understood or enjoyed by a great deal of neophytes!
 
 However, she will keep The Black Lodge at bay for the forseeable future. 93.
 
+* In Use
+
+#+HTML: <p align="center"><img src="assets/demo.gif" width="100%" alt="moonchild with ivory: launching apps, stepping through windows, splits, the window switcher, reordering, previews, workspaces, fullscreen and the menus"></p>
+
 * Commands
 
 Bars and scripts drive her by writing lines to the FIFO in =$MOONCHILD=, as
