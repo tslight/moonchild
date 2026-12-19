@@ -77,6 +77,7 @@ typedef struct {
 	const Arg arg;
 } Key;
 #define LOCKED (1u << 31) /* in a Key's mod: also works while locked */
+#define REPEAT (1u << 30) /* in a Key's mod: repeats while held */
 
 typedef struct {
 	const char *name;
@@ -163,7 +164,8 @@ struct Monitor {
 /* variables */
 static struct wl_display *dpy;
 static struct wl_event_loop *loop;
-static struct wl_event_source *drawsrc;
+static struct wl_event_source *drawsrc, *repeatsrc;
+static const Key *held;     /* a REPEAT binding, while its key is down */
 static struct wlr_scene_rect *border; /* around the focused half of a split */
 static Monitor *resizing;   /* whose split divider is being dragged */
 static Client *warped;      /* focused when the pointer was last brought along */
@@ -440,7 +442,7 @@ setactive(Client *c, int on)
 {
 	if (c && c->xdg->scheduled.activated != on)
 		wlr_xdg_toplevel_set_activated(c->xdg, on);
-	if (c && c->ftl)
+	if (c)
 		wlr_foreign_toplevel_handle_v1_set_activated(c->ftl, on);
 }
 
@@ -450,8 +452,6 @@ ftlshow(Client *c, struct wlr_output *o)
 {
 	Monitor *m;
 
-	if (!c->ftl)
-		return;
 	wlr_foreign_toplevel_handle_v1_set_fullscreen(c->ftl, c->xdg->scheduled.fullscreen);
 	wl_list_for_each(m, &mons, link)
 		if (m->output != o)
@@ -546,12 +546,9 @@ refocus(void)
 	Monitor *m;
 
 	if (locked) {
-		if (selmon && selmon->locksurf)
-			s = selmon->locksurf->surface;
-		else
-			wl_list_for_each(m, &mons, link)
-				if (m->locksurf && (s = m->locksurf->surface))
-					break;
+		wl_list_for_each(m, &mons, link) /* selmon's, else the first */
+			if (m->locksurf && (!s || m == selmon))
+				s = m->locksurf->surface;
 	} else if (focuslayer) {
 		s = focuslayer->ls->surface;
 	} else if (c) {
@@ -628,8 +625,7 @@ orphan(Client *c, Client *np)
 	wl_list_for_each_safe(d, tmp, &dialogs, link) {
 		if (d->parent != c)
 			continue;
-		if (d->ftl)
-			wlr_foreign_toplevel_handle_v1_set_parent(d->ftl, np ? np->ftl : NULL);
+		wlr_foreign_toplevel_handle_v1_set_parent(d->ftl, np ? np->ftl : NULL);
 		if ((d->parent = np))
 			continue;
 		wl_list_remove(&d->link);
@@ -733,8 +729,7 @@ ftlreannounce(struct wl_list *from)
 		ftlshow(c, c->mon && c->ws == c->mon->ws ? c->mon->output : NULL);
 	}
 	wl_list_for_each(c, &dialogs, link) /* their parents' went */
-		if (c->ftl && c->parent)
-			wlr_foreign_toplevel_handle_v1_set_parent(c->ftl, c->parent->ftl);
+		wlr_foreign_toplevel_handle_v1_set_parent(c->ftl, c->parent->ftl);
 }
 
 static void
@@ -1210,8 +1205,6 @@ newlocksurface(struct wl_listener *l, void *data)
 	refocus();
 }
 
-static void cycleend(int commit);
-
 static void
 newlock(struct wl_listener *l, void *data)
 {
@@ -1232,8 +1225,7 @@ newlock(struct wl_listener *l, void *data)
 	}
 	redraw();
 	resizing = NULL; /* no drag carries on unseen */
-	if (cycling)
-		cycleend(0);
+	cycling = 0;
 	wlr_scene_node_set_enabled(&lockbg->node, true);
 	wlr_seat_pointer_end_grab(seat);
 	wlr_seat_pointer_clear_focus(seat);
@@ -1267,10 +1259,11 @@ candidate(int i)
 static int
 ncandidates(void)
 {
+	Client *c;
 	int n = 0;
 
-	while (candidate(n))
-		n++;
+	wl_list_for_each(c, &fstack, flink)
+		n += cyclable(c);
 	return n;
 }
 
@@ -1377,27 +1370,24 @@ drawswitcher(void)
 }
 
 static void
-cycleend(int commit)
+cycleend(void)
 {
-	Client *c = commit ? candidate(cycleidx) : NULL;
+	Client *c = candidate(cycleidx);
 
 	cycling = 0;
 	redraw();
-	if (!commit)
-		return;
 	/* leave+enter so the app forgets the modifier press it saw */
 	wlr_seat_keyboard_notify_clear_focus(seat);
 	focus(c ? c : selclient());
 }
 
 static void
-sendto(int ws, int follow)
+sendto(Client *c, int ws, int follow)
 {
-	Client *c = selclient();
-
 	if (!c || ws == c->ws || ws < 0 || ws >= NWS)
 		return;
-	selmon->cur[c->ws] = neighbour(c);
+	if (selmon->cur[c->ws] == c)
+		selmon->cur[c->ws] = neighbour(c);
 	c->ws = ws;
 	selmon->cur[ws] = c;
 	if (follow)
@@ -1447,7 +1437,7 @@ cycle(const Arg *arg)
 	if (cyclemods)
 		redraw();
 	else
-		cycleend(1);
+		cycleend();
 }
 
 /* .i 1 turns the displays on, 0 off */
@@ -1704,17 +1694,15 @@ ctl(char *s)
 		;
 	if (i < 2)
 		(i ? quit : displays)(&(Arg){ 0 });
-	if (i < 2 || locked)
+	if (i < 2 || i == (int)LENGTH(cmds) || locked)
 		return;
-	if ((m = monat(cursor->x, cursor->y)) && m != selmon) { /* whose bar was clicked */
-		selmon = m;
-		focus(selclient());
-	}
+	if ((m = monat(cursor->x, cursor->y)) && m != selmon) /* whose bar was clicked */
+		focus((selmon = m)->cur[m->ws]);
 	if (i < 4)
-		sendto(a - 1, i == 2);
+		sendto(b && selmon ? atplace(selmon, b) : selclient(), a - 1, i == 2);
 	else if (i < 8)
 		(i < 6 ? togglesplit : movestep)(&(Arg){ .i = i < 6 ? i - 3 : i == 6 ? -1 : +1 });
-	else if (i == 8 && selmon && (c = atplace(selmon, a)) && (n = atplace(selmon, b)) && c != n)
+	else if (selmon && (c = atplace(selmon, a)) && (n = atplace(selmon, b)) && c != n)
 		moveto(c, n, a < b);
 }
 
@@ -1742,14 +1730,14 @@ onsignal(int sig, void *data)
 static void
 tag(const Arg *arg)
 {
-	sendto(arg->i, 1);
+	sendto(selclient(), arg->i, 1);
 }
 
 static void
 tagstep(const Arg *arg)
 {
 	if (selmon)
-		sendto((selmon->ws + arg->i + NWS) % NWS, 1);
+		sendto(selclient(), (selmon->ws + arg->i + NWS) % NWS, 1);
 }
 
 static void
@@ -1821,6 +1809,16 @@ modmask(xkb_keysym_t sym)
 	}
 }
 
+static int
+keyrepeat(void *data)
+{
+	if (held && repeat_rate > 0 && (!locked || held->mod & LOCKED)) {
+		wl_event_source_timer_update(repeatsrc, 1000 / repeat_rate);
+		held->func(&held->arg);
+	}
+	return 0;
+}
+
 static void
 keypress(struct wl_listener *l, void *data)
 {
@@ -1832,6 +1830,7 @@ keypress(struct wl_listener *l, void *data)
 	int n, i, handled;
 	size_t j;
 
+	held = NULL; /* its timer, if set, then does nothing */
 	keymods = CLEANMASK(wlr_keyboard_get_modifiers(k->kb));
 	if (pressed ? wake() : (active(), 0)) /* the waking key is not typed */
 		return;
@@ -1854,14 +1853,18 @@ keypress(struct wl_listener *l, void *data)
 	handled = cycling && pressed;
 	for (i = 0; i < n; i++) {
 		if (cycling && !pressed && (modmask(syms[i]) & cyclemods)) {
-			cycleend(1); /* swallowed: the app never sees a lone modifier */
+			cycleend(); /* swallowed: the app never sees a lone modifier */
 			return;
 		}
 		for (j = 0; pressed && j < LENGTH(keys); j++)
-			if (syms[i] == keys[j].keysym && keymods == (keys[j].mod & ~LOCKED)
+			if (syms[i] == keys[j].keysym && keymods == (keys[j].mod & ~(LOCKED | REPEAT))
 					&& (cycling ? keys[j].func == cycle : !locked || keys[j].mod & LOCKED)) {
 				keys[j].func(&keys[j].arg);
 				handled = 1;
+				if (keys[j].mod & REPEAT) {
+					held = &keys[j];
+					wl_event_source_timer_update(repeatsrc, repeat_delay);
+				}
 			}
 	}
 	if (!handled) {
@@ -1876,7 +1879,7 @@ keymodifiers(struct wl_listener *l, void *data)
 	Keyboard *k = wl_container_of(l, k, modifiers);
 	uint32_t mods = CLEANMASK(wlr_keyboard_get_modifiers(k->kb));
 	if (cycling && (mods & cyclemods) != cyclemods)
-		cycleend(1); /* fallback if the release wasn't a known modifier key */
+		cycleend(); /* fallback if the release wasn't a known modifier key */
 	wlr_seat_set_keyboard(seat, k->kb);
 	wlr_seat_keyboard_notify_modifiers(seat, &k->kb->modifiers);
 }
@@ -2479,7 +2482,6 @@ sessionactive(struct wl_listener *l, void *data)
 		movemon(m, selmon);
 		free(m);
 	}
-	arrange(selmon);
 	focus(selclient());
 }
 
@@ -2515,6 +2517,7 @@ setup(void)
 	if (!(dpy = wl_display_create()))
 		die("cannot create display");
 	loop = wl_display_get_event_loop(dpy);
+	repeatsrc = wl_event_loop_add_timer(loop, keyrepeat, NULL);
 	for (i = 0; i < (int)LENGTH(sigs); i++)
 		if (!(srcs[i] = wl_event_loop_add_signal(loop, sigs[i], onsignal, NULL)))
 			die("cannot handle signals");
@@ -2677,6 +2680,7 @@ main(int argc, char *argv[])
 	unlink(ctlpath);
 	if (drawsrc)
 		wl_event_source_remove(drawsrc);
+	wl_event_source_remove(repeatsrc);
 	wl_display_destroy(dpy);
 	return quitting ? EXIT_SUCCESS : EXIT_FAILURE;
 usage:

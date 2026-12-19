@@ -161,6 +161,9 @@ check "move 4 1 moves the window at place 4 to place 1" soon order zwxy
 check "leaving the focus be" has "top w active shown"
 mctl move 1 3
 check "and move 1 3 back to place 3" soon order wxzy
+mctl follow 2 2
+check "follow 2 2 moves the window at place 2 to workspace 2 and follows it" soon has "top x active shown"
+check "there" has "ws 2 active"
 for w in $wins; do kill "$w"; done
 c ws 1 > /dev/null
 soon has "top a active shown"

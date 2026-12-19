@@ -56,7 +56,7 @@ static const char *autostart[] = {
 	NULL,
 };
 
-/* LOCKED bindings also work on the lock screen */
+/* LOCKED bindings also work on the lock screen, REPEAT ones repeat while held */
 static const Key keys[] = {
 	/* modifier      key                        function       argument */
 	/* switcher, hold the modifier to pick: 1 this workspace, 2 this app's windows, 3 all */
@@ -97,14 +97,14 @@ static const Key keys[] = {
 	{ MODKEY|SHIFT,  XKB_KEY_3,                 spawn,         SHOT("grim") },
 	{ MODKEY|SHIFT,  XKB_KEY_4,                 spawn,         SHOT("g=$(slurp) && grim -g \"$g\"") },
 	{ 0,             XKB_KEY_Print,             spawn,         SHOT("grim") },
-	{ LOCKED, XKB_KEY_XF86AudioRaiseVolume,  spawn, CMD("wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", "5%+") },
-	{ LOCKED, XKB_KEY_XF86AudioLowerVolume,  spawn, CMD("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-") },
-	{ LOCKED, XKB_KEY_XF86AudioMute,         spawn, CMD("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle") },
-	{ LOCKED, XKB_KEY_XF86AudioMicMute,      spawn, CMD("wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle") },
-	{ LOCKED, XKB_KEY_XF86MonBrightnessUp,   spawn, CMD("brightnessctl", "-q", "set", "5%+") },
-	{ LOCKED, XKB_KEY_XF86MonBrightnessDown, spawn, CMD("brightnessctl", "-q", "set", "5%-") },
-	{ LOCKED, XKB_KEY_XF86KbdBrightnessUp,   spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%+") },
-	{ LOCKED, XKB_KEY_XF86KbdBrightnessDown, spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%-") },
+	{ LOCKED|REPEAT, XKB_KEY_XF86AudioRaiseVolume,  spawn, CMD("wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", "5%+") },
+	{ LOCKED|REPEAT, XKB_KEY_XF86AudioLowerVolume,  spawn, CMD("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-") },
+	{ LOCKED,        XKB_KEY_XF86AudioMute,         spawn, CMD("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle") },
+	{ LOCKED,        XKB_KEY_XF86AudioMicMute,      spawn, CMD("wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle") },
+	{ LOCKED|REPEAT, XKB_KEY_XF86MonBrightnessUp,   spawn, CMD("brightnessctl", "-q", "set", "5%+") },
+	{ LOCKED|REPEAT, XKB_KEY_XF86MonBrightnessDown, spawn, CMD("brightnessctl", "-q", "set", "5%-") },
+	{ LOCKED|REPEAT, XKB_KEY_XF86KbdBrightnessUp,   spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%+") },
+	{ LOCKED|REPEAT, XKB_KEY_XF86KbdBrightnessDown, spawn, CMD("brightnessctl", "-q", "-d", "*::kbd_backlight", "set", "10%-") },
 	WS(XKB_KEY_1, 0), WS(XKB_KEY_2, 1), WS(XKB_KEY_3, 2), WS(XKB_KEY_4, 3),
 	{ MODKEY|CTRL,   XKB_KEY_BackSpace,         menu,          CMD("ivory-menu", "power") },
 };
