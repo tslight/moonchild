@@ -1555,9 +1555,14 @@ focusstep(const Arg *arg)
 
 	if (!c)
 		return;
-	if (!(n = adjacent(c, arg->i))) /* wrap to the far end */
+	if (!(n = adjacent(c, arg->i))) { /* wrap to the far end */
 		for (n = c; (t = adjacent(n, -arg->i)); n = t)
 			;
+		if (selmon->split[c->ws] && (t = adjacent(n, arg->i))) { /* a split pairs it with its neighbour there */
+			wl_list_remove(&t->flink);
+			wl_list_insert(&fstack, &t->flink);
+		}
+	}
 	if (n != c)
 		focus(n);
 }
