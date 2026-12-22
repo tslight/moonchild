@@ -156,6 +156,10 @@ mctl earlier
 mctl earlier
 check "earlier a place earlier" soon order wxyz
 check "still focused" has "top w active shown"
+mctl earlier
+check "earlier from the first place wraps to the last" soon order xyzw
+mctl later
+check "and later from the last back to the first" soon order wxyz
 mctl move 4 1
 check "move 4 1 moves the window at place 4 to place 1" soon order zwxy
 check "leaving the focus be" has "top w active shown"

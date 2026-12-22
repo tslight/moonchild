@@ -151,7 +151,8 @@ struct Monitor {
 	struct wlr_box m, w; /* whole monitor, window area (logical) */
 	int ws, prevws;
 	Client *cur[NWS]; /* visible client per workspace */
-	int split[NWS];   /* also show the previously focused one: 1 beside, 2 below */
+	int split[NWS];   /* also show a neighbour of cur: 1 beside, 2 below */
+	int after[NWS];   /* the one after cur, rather than before, if it has both */
 	int ratio[NWS];   /* the first half's share, in per mille off 500 */
 	struct wlr_ext_workspace_group_handle_v1 *wsgroup;
 	struct wlr_ext_workspace_handle_v1 *wsh[NWS];
@@ -263,6 +264,14 @@ adjacent(Client *c, int dir)
 	return NULL;
 }
 
+/* the last of c's workspace's windows going dir */
+static Client *
+farthest(Client *c, int dir)
+{
+	Client *n = adjacent(c, dir);
+	return n ? farthest(n, dir) : c;
+}
+
 static Client *
 neighbour(Client *c)
 {
@@ -292,9 +301,7 @@ clientfromsurface(struct wlr_surface *s)
 static Client *
 root(Client *c)
 {
-	while (c->parent)
-		c = c->parent;
-	return c;
+	return c->parent ? root(c->parent) : c;
 }
 
 /* what gets the keyboard: the newest dialog anywhere under c */
@@ -308,25 +315,21 @@ top(Client *c)
 	return c;
 }
 
-/* a split workspace shows cur and the last focused before it, in strip order:
- * 1 for the left one, 2 for the right, else 0 */
+/* a split workspace shows cur and a neighbour not fullscreen: 1 for the left one, 2 for the right, else 0 */
 static int
 half(Client *c)
 {
 	Monitor *m = c->mon;
-	Client *cur = m->cur[c->ws], *o, *f;
+	Client *cur = m->cur[c->ws], *o;
+	int a = m->after[c->ws];
 
 	if (!m->split[c->ws] || !cur || cur->xdg->scheduled.fullscreen)
 		return 0;
-	wl_list_for_each(o, &fstack, flink)
-		if (o != cur && o->mon == m && o->ws == c->ws)
-			break;
-	if (&o->flink == &fstack || o->xdg->scheduled.fullscreen || (c != cur && c != o))
+	if (!(o = adjacent(cur, a ? +1 : -1)) || o->xdg->scheduled.fullscreen)
+		o = adjacent(cur, (a = !a) ? +1 : -1);
+	if (!o || o->xdg->scheduled.fullscreen || (c != cur && c != o))
 		return 0;
-	wl_list_for_each(f, &clients, link)
-		if (f == cur || f == o)
-			break;
-	return f == c ? 1 : 2;
+	return (c == cur) == a ? 1 : 2;
 }
 
 static int
@@ -340,12 +343,11 @@ static struct wlr_box
 halfbox(Monitor *m, int ws, int h)
 {
 	struct wlr_box b = m->w;
-	int below = m->split[ws] == 2, *pos, *len, first;
+	int *pos = m->split[ws] == 2 ? &b.y : &b.x, first;
+	int *len = m->split[ws] == 2 ? &b.height : &b.width;
 
 	if (!h)
 		return b;
-	pos = below ? &b.y : &b.x;
-	len = below ? &b.height : &b.width;
 	first = *len * (500 + m->ratio[ws]) / 1000;
 	*pos += h == 1 ? 0 : first;
 	*len = h == 1 ? first : *len - first;
@@ -461,7 +463,6 @@ ftlshow(Client *c, struct wlr_output *o)
 }
 
 static void drawswitcher(void);
-static void ftlreannounce(struct wl_list *from);
 static void checkidle(void);
 static void motionnotify(uint32_t time);
 
@@ -483,10 +484,10 @@ redraw(void)
 static void
 arrange(Monitor *m)
 {
-	struct wlr_box b, *g;
+	struct wlr_box b;
 	struct wlr_scene_node *st;
 	Client *c;
-	int v, i;
+	int v, h, i;
 
 	if (!m || !m->output)
 		return;
@@ -496,18 +497,17 @@ arrange(Monitor *m)
 		if (c->mon != m)
 			continue;
 		ftlshow(c, c->ws == m->ws ? m->output : NULL);
-		wlr_scene_node_set_enabled(&c->scene->node, (v = visible(c)));
+		h = half(c);
+		wlr_scene_node_set_enabled(&c->scene->node, (v = c->ws == m->ws && (c == m->cur[c->ws] || h)));
 		wlr_scene_node_reparent(&c->scene->node,
 			layers[c->xdg->scheduled.fullscreen ? LyrFS : LyrTile]);
-		b = clientbox(c);
-		g = &c->xdg->base->geometry;
-		if (!v && m->split[c->ws] && !c->xdg->scheduled.fullscreen)
-			b = halfbox(m, c->ws, 1); /* hidden on a split one: a half's size, as the switcher shows */
+		/* hidden on a split one: a half's size, as the switcher shows */
+		b = c->xdg->scheduled.fullscreen ? m->m : halfbox(m, c->ws, v ? h : !!m->split[c->ws]);
 		if (v || !resizing)
 			setsize(c, &b);
 		st = wl_container_of(c->scene->children.next, st, link); /* its surfaces, not popups */
-		wlr_scene_subsurface_tree_set_clip(st, m->split[c->ws]
-			? &(struct wlr_box){ g->x, g->y, b.width, b.height } : NULL);
+		wlr_scene_subsurface_tree_set_clip(st, m->split[c->ws] ? &(struct wlr_box){
+			c->xdg->base->geometry.x, c->xdg->base->geometry.y, b.width, b.height } : NULL);
 		place(c, b);
 	}
 	wl_list_for_each(c, &dialogs, link) {
@@ -518,8 +518,8 @@ arrange(Monitor *m)
 		place(c, clientbox(c));
 	}
 	if (m == selmon) {
-		if ((v = (c = selclient()) && half(c))) {
-			b = clientbox(c);
+		if ((h = (c = selclient()) ? half(c) : 0)) {
+			b = halfbox(m, m->ws, h);
 			wlr_scene_node_set_position(&border->node, b.x - borderpx, b.y - borderpx);
 			wlr_scene_rect_set_size(border, b.width + 2 * borderpx, b.height + 2 * borderpx);
 			/* focus moved by keyboard or swipe: bring the pointer along, off the other half */
@@ -530,7 +530,7 @@ arrange(Monitor *m)
 					cursor->x, cursor->y))
 				wlr_cursor_warp_closest(cursor, NULL, b.x + b.width / 2, b.y + b.height / 2);
 		}
-		wlr_scene_node_set_enabled(&border->node, v);
+		wlr_scene_node_set_enabled(&border->node, h);
 		warped = c;
 	}
 	motionnotify(0);
@@ -580,7 +580,7 @@ ondemand(LayerSurface *l)
 static void
 focus(Client *c)
 {
-	Client *t;
+	Client *t, *o;
 
 	if (focuslayer && !exclusive(focuslayer))
 		focuslayer = NULL;
@@ -592,6 +592,8 @@ focus(Client *c)
 			c->mon->ws = c->ws;
 		}
 		selmon = c->mon;
+		if ((o = c->mon->cur[c->ws]) && (adjacent(c, +1) == o || adjacent(c, -1) == o))
+			c->mon->after[c->ws] = adjacent(c, +1) == o; /* a split keeps the one it came from */
 		c->mon->cur[c->ws] = c;
 		wl_list_remove(&c->flink);
 		wl_list_insert(&fstack, &c->flink);
@@ -613,31 +615,6 @@ setfullscreen(Client *c, int on)
 		arrange(c->mon);
 	else if (selmon) /* not mapped yet */
 		setsize(c, on ? &selmon->m : &selmon->w);
-}
-
-/* c's dialogs go to np, or into the strip after c when it has no parent */
-static void
-orphan(Client *c, Client *np)
-{
-	Client *d, *tmp;
-	int moved = 0;
-
-	wl_list_for_each_safe(d, tmp, &dialogs, link) {
-		if (d->parent != c)
-			continue;
-		wlr_foreign_toplevel_handle_v1_set_parent(d->ftl, np ? np->ftl : NULL);
-		if ((d->parent = np))
-			continue;
-		wl_list_remove(&d->link);
-		wl_list_insert(&c->link, &d->link);
-		wl_list_insert(fstack.prev, &d->flink);
-		d->mon = c->mon;
-		d->ws = c->ws;
-		tile(d);
-		moved = 1;
-	}
-	if (moved)
-		ftlreannounce(c->link.next);
 }
 
 static void
@@ -730,6 +707,31 @@ ftlreannounce(struct wl_list *from)
 	}
 	wl_list_for_each(c, &dialogs, link) /* their parents' went */
 		wlr_foreign_toplevel_handle_v1_set_parent(c->ftl, c->parent->ftl);
+}
+
+/* c's dialogs go to np, or into the strip after c when it has no parent */
+static void
+orphan(Client *c, Client *np)
+{
+	Client *d, *tmp;
+	int moved = 0;
+
+	wl_list_for_each_safe(d, tmp, &dialogs, link) {
+		if (d->parent != c)
+			continue;
+		wlr_foreign_toplevel_handle_v1_set_parent(d->ftl, np ? np->ftl : NULL);
+		if ((d->parent = np))
+			continue;
+		wl_list_remove(&d->link);
+		wl_list_insert(&c->link, &d->link);
+		wl_list_insert(fstack.prev, &d->flink);
+		d->mon = c->mon;
+		d->ws = c->ws;
+		tile(d);
+		moved = 1;
+	}
+	if (moved)
+		ftlreannounce(c->link.next);
 }
 
 static void
@@ -1375,7 +1377,6 @@ cycleend(void)
 	Client *c = candidate(cycleidx);
 
 	cycling = 0;
-	redraw();
 	/* leave+enter so the app forgets the modifier press it saw */
 	wlr_seat_keyboard_notify_clear_focus(seat);
 	focus(c ? c : selclient());
@@ -1447,12 +1448,11 @@ displays(const Arg *arg)
 	struct wlr_output_state st;
 	Monitor *m;
 
-	wl_list_for_each(m, &mons, link) {
-		wlr_output_state_init(&st);
-		wlr_output_state_set_enabled(&st, arg->i);
+	wlr_output_state_init(&st);
+	wlr_output_state_set_enabled(&st, arg->i);
+	wl_list_for_each(m, &mons, link)
 		wlr_output_commit_state(m->output, &st);
-		wlr_output_state_finish(&st);
-	}
+	wlr_output_state_finish(&st);
 	asleep = !arg->i;
 	checklocked();
 	redraw();
@@ -1551,19 +1551,9 @@ focusorspawn(const Arg *arg)
 static void
 focusstep(const Arg *arg)
 {
-	Client *c = selclient(), *n, *t;
+	Client *c = selclient(), *n;
 
-	if (!c)
-		return;
-	if (!(n = adjacent(c, arg->i))) { /* wrap to the far end */
-		for (n = c; (t = adjacent(n, -arg->i)); n = t)
-			;
-		if (selmon->split[c->ws] && (t = adjacent(n, arg->i))) { /* a split pairs it with its neighbour there */
-			wl_list_remove(&t->flink);
-			wl_list_insert(&fstack, &t->flink);
-		}
-	}
-	if (n != c)
+	if (c && (n = adjacent(c, arg->i) ? adjacent(c, arg->i) : farthest(c, -arg->i)) != c) /* else wrap */
 		focus(n);
 }
 
@@ -1610,6 +1600,10 @@ moveto(Client *c, Client *n, int later)
 	struct wl_list *from = later ? c->link.next : &c->link; /* the first to move */
 	wl_list_remove(&c->link);
 	wl_list_insert(later ? &n->link : n->link.prev, &c->link);
+	if (c == c->mon->cur[c->ws]) { /* a split shows it beside the one it passed, the pointer following */
+		c->mon->after[c->ws] = !later;
+		warped = NULL;
+	}
 	ftlreannounce(from);
 	arrange(c->mon);
 }
@@ -1618,8 +1612,10 @@ static void
 movestep(const Arg *arg)
 {
 	Client *c = selclient(), *n;
-	if (c && (n = adjacent(c, arg->i)))
-		moveto(c, n, arg->i > 0);
+	int d = arg->i;
+
+	if (c && ((n = adjacent(c, d)) || (n = farthest(c, d = -d)) != c)) /* else wrap to the far end */
+		moveto(c, n, d > 0);
 }
 
 /* only a quit exits 0: a login shell can then hand itself back only to the user who quit */
@@ -2084,21 +2080,20 @@ static Monitor *
 ondivider(void)
 {
 	Monitor *m = monat(cursor->x, cursor->y);
-	struct wlr_scene_node *n = wlr_scene_node_at(&scene->tree.node, cursor->x, cursor->y, NULL, NULL);
-	int d;
+	struct wlr_scene_node *n;
 
-	if (!m || !m->cur[m->ws] || !half(m->cur[m->ws]))
+	if (!m || !m->cur[m->ws] || !half(m->cur[m->ws])
+			|| abs((m->split[m->ws] == 2 ? halfbox(m, m->ws, 2).y - (int)cursor->y
+			: halfbox(m, m->ws, 2).x - (int)cursor->x) - borderpx) > 2 * borderpx)
 		return NULL;
-	if (n && n != &border->node) { /* only a wallpaper may show through the gap */
+	/* only a wallpaper may show through the gap */
+	if ((n = wlr_scene_node_at(&scene->tree.node, cursor->x, cursor->y, NULL, NULL)) && n != &border->node) {
 		while (n->parent != &scene->tree)
 			n = &n->parent->node;
 		if (n != &layers[LyrBg]->node && n != &layers[LyrBottom]->node)
 			return NULL;
 	}
-	d = m->split[m->ws] == 2
-		? m->w.y + m->w.height * (500 + m->ratio[m->ws]) / 1000 - (int)cursor->y
-		: m->w.x + m->w.width * (500 + m->ratio[m->ws]) / 1000 - (int)cursor->x;
-	return abs(d) <= 2 * borderpx ? m : NULL;
+	return m;
 }
 
 static void
@@ -2108,7 +2103,6 @@ buttonpress(struct wl_listener *l, void *data)
 	uint32_t bit = 1u << (ev->button & 31);
 	int woke = wake();
 	struct wlr_surface *s;
-	double sx, sy;
 
 	if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED) {
 		if (swallowed & bit) {
@@ -2124,7 +2118,7 @@ buttonpress(struct wl_listener *l, void *data)
 	} else if (woke) {
 		swallowed |= bit;
 		return;
-	} else if (focuslayer && exclusive(focuslayer) && (!(s = surfaceat(cursor->x, cursor->y, &sx, &sy))
+	} else if (focuslayer && exclusive(focuslayer) && (!(s = surfaceat(cursor->x, cursor->y, NULL, NULL))
 			|| mainsurface(s) != focuslayer->ls->surface)) {
 		swallowed |= bit; /* a click outside a menu closes it and does nothing else */
 		wlr_layer_surface_v1_destroy(focuslayer->ls);
@@ -2134,7 +2128,7 @@ buttonpress(struct wl_listener *l, void *data)
 		wlr_cursor_set_xcursor(cursor, cursor_mgr,
 			resizing->split[resizing->ws] == 2 ? "row-resize" : "col-resize");
 		return;
-	} else if ((s = surfaceat(cursor->x, cursor->y, &sx, &sy))) {
+	} else if ((s = surfaceat(cursor->x, cursor->y, NULL, NULL))) {
 		clickfocus(wlr_surface_get_root_surface(s));
 	}
 	wlr_seat_pointer_notify_button(seat, ev->time_msec, ev->button, ev->state);
@@ -2542,7 +2536,6 @@ setup(void)
 	lockbg = wlr_scene_rect_create(layers[LyrLock], 1, 1, (float[4]){ 0, 0, 0, 1 });
 	rgba(selbg | 0xff, col);
 	border = wlr_scene_rect_create(layers[LyrTile], 1, 1, col);
-	wlr_scene_node_set_enabled(&border->node, false);
 	wlr_scene_node_set_enabled(&lockbg->node, false);
 	output_layout = wlr_output_layout_create(dpy);
 	scene_layout = wlr_scene_attach_output_layout(scene, output_layout);
