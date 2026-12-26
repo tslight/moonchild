@@ -3,3 +3,6 @@ moonchild-*.pkg.tar.zst
 moonchild/
 pkg/
 protocols/*-protocol.h
+# nix build
+result
+result-*

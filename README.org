@@ -73,6 +73,36 @@ show nothing.
   echo "move 4 1" >> "$MOONCHILD"   # the 4th window first
 #+end_src
 
+* NixOS
+
+The flake has a module, which installs moonchild, ivory and everything the
+keys and menus run, with the lock screen's PAM and the session for display
+managers:
+
+#+begin_src nix
+  # flake.nix
+  inputs.moonchild = {
+    url = "github:tslight/moonchild";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  # configuration.nix, given inputs (specialArgs)
+  imports = [ inputs.moonchild.nixosModules.default ];
+  programs.moonchild.enable = true;
+#+end_src
+
+=nix flake update moonchild= moves it on. Your own =config.h=:
+
+#+begin_src nix
+  programs.moonchild.package =
+    inputs.moonchild.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs {
+      postPatch = "cp ${./config.h} config.h";
+    };
+#+end_src
+
+=nix build= builds it from a checkout, and =nix flake check= boots a NixOS
+VM with the module, logged straight into moonchild, with its bar.
+
 * Manual
 
 =man moonchild= has all of it: the keybindings, pointer and touchpad,
