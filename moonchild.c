@@ -59,6 +59,8 @@
 #define MIN(A, B)        ((A) < (B) ? (A) : (B))
 #define CLEANMASK(mask)  ((mask) & ~WLR_MODIFIER_CAPS & ~WLR_MODIFIER_MOD2)
 #define LISTEN(E, L, H)  wl_signal_add((E), ((L)->notify = (H), (L)))
+#define UNLISTEN(...)    for (struct wl_listener **l_ = (struct wl_listener *[]){ __VA_ARGS__, NULL }; \
+	*l_; l_++) wl_list_remove(&(*l_)->link)
 #define LISTEN_STATIC(E, H) do { assert(nstatics < (int)LENGTH(statics)); \
 	LISTEN((E), &statics[nstatics], (H)); nstatics++; } while (0)
 
@@ -189,14 +191,14 @@ static struct wlr_pointer_gestures_v1 *gestures;
 static struct wlr_cursor *cursor;
 static struct wlr_xcursor_manager *cursor_mgr;
 static struct wlr_seat *seat;
-static struct wl_list clients; /* Client.link */
-static struct wl_list mons;    /* Monitor.link */
-static struct wl_list fstack;  /* Client.flink */
-static struct wl_list dialogs; /* Client.link */
+static struct wl_list clients = { &clients, &clients }; /* Client.link */
+static struct wl_list mons = { &mons, &mons }; /* Monitor.link */
+static struct wl_list fstack = { &fstack, &fstack }; /* Client.flink */
+static struct wl_list dialogs = { &dialogs, &dialogs }; /* Client.link */
 static struct wlr_scene_tree *switcher;
 static struct wlr_foreign_toplevel_manager_v1 *toplevelmgr;
 static struct wlr_ext_workspace_manager_v1 *wsmgr;
-static struct wl_list layersurfs; /* LayerSurface.link */
+static struct wl_list layersurfs = { &layersurfs, &layersurfs }; /* LayerSurface.link */
 static LayerSurface *focuslayer;  /* layer surface wanting the keyboard */
 static Client *activec;           /* toplevel told it is activated */
 static struct wlr_session_lock_v1 *curlock;
@@ -218,7 +220,8 @@ static int asleep;
 static int lockpending;         /* locked not yet sent */
 static struct wlr_idle_notifier_v1 *idle;
 static struct wlr_idle_inhibit_manager_v1 *inhibitmgr;
-static struct wl_list parked; /* monitors gone with the session to another VT, windows and all */
+/* monitors gone with the session to another VT, windows and all */
+static struct wl_list parked = { &parked, &parked };
 static struct wl_listener statics[32]; /* removed at exit: wlroots asserts on leftovers */
 static int nstatics;
 static uint32_t cyclemods, keymods;
@@ -244,10 +247,10 @@ ecalloc(size_t n, size_t size)
 static void
 rgba(uint32_t c, float f[4])
 {
-	f[0] = (c >> 24) / 255.0f;
-	f[1] = (c >> 16 & 0xff) / 255.0f;
-	f[2] = (c >> 8 & 0xff) / 255.0f;
-	f[3] = (c & 0xff) / 255.0f;
+	int i;
+
+	for (i = 0; i < 4; i++)
+		f[i] = (c >> (24 - 8 * i) & 0xff) / 255.0f;
 }
 
 /* clients */
@@ -580,7 +583,7 @@ ondemand(LayerSurface *l)
 static void
 focus(Client *c)
 {
-	Client *t, *o;
+	Client *t, *o, *n;
 
 	if (focuslayer && !exclusive(focuslayer))
 		focuslayer = NULL;
@@ -592,8 +595,8 @@ focus(Client *c)
 			c->mon->ws = c->ws;
 		}
 		selmon = c->mon;
-		if ((o = c->mon->cur[c->ws]) && (adjacent(c, +1) == o || adjacent(c, -1) == o))
-			c->mon->after[c->ws] = adjacent(c, +1) == o; /* a split keeps the one it came from */
+		if ((o = c->mon->cur[c->ws]) && ((n = adjacent(c, +1)) == o || adjacent(c, -1) == o))
+			c->mon->after[c->ws] = n == o; /* a split keeps the one it came from */
 		c->mon->cur[c->ws] = c;
 		wl_list_remove(&c->flink);
 		wl_list_insert(&fstack, &c->flink);
@@ -683,10 +686,7 @@ ftldestroy(Client *c)
 {
 	if (!c->ftl)
 		return;
-	wl_list_remove(&c->ftl_activate.link);
-	wl_list_remove(&c->ftl_close.link);
-	wl_list_remove(&c->ftl_fullscreen.link);
-	wl_list_remove(&c->ftl_rect.link);
+	UNLISTEN(&c->ftl_activate, &c->ftl_close, &c->ftl_fullscreen, &c->ftl_rect);
 	wlr_foreign_toplevel_handle_v1_destroy(c->ftl);
 	c->ftl = NULL;
 }
@@ -740,11 +740,11 @@ mapnotify(struct wl_listener *l, void *data)
 	Client *c = wl_container_of(l, c, map);
 	Client *p = clientfromtoplevel(c->xdg->parent), *s = selclient();
 
+	if (c->xdg->scheduled.maximized == (p && root(p)->mon)) /* its parent came or went since the first commit */
+		(c->xdg->scheduled.maximized ? floating : tile)(c);
 	if (p && root(p)->mon) {
 		c->parent = p;
 		ftlcreate(c);
-		if (c->xdg->scheduled.maximized) /* parent set after the first commit */
-			floating(c);
 		wl_list_insert(&dialogs, &c->link);
 		wlr_scene_node_reparent(&c->scene->node, layers[LyrDialog]);
 		if (root(p) == s)
@@ -753,8 +753,6 @@ mapnotify(struct wl_listener *l, void *data)
 			arrange(root(p)->mon);
 		return;
 	}
-	if (c->xdg->parent)
-		tile(c);
 	c->mon = selmon;
 	c->ws = selmon ? selmon->ws : 0;
 	wl_list_insert(s ? &s->link : clients.prev, &c->link);
@@ -874,8 +872,7 @@ static void
 decodestroy(struct wl_listener *l, void *data)
 {
 	Client *c = wl_container_of(l, c, deco_destroy);
-	wl_list_remove(&c->deco_mode.link);
-	wl_list_remove(&c->deco_destroy.link);
+	UNLISTEN(&c->deco_mode, &c->deco_destroy);
 	c->deco = NULL;
 }
 
@@ -883,17 +880,8 @@ static void
 destroynotify(struct wl_listener *l, void *data)
 {
 	Client *c = wl_container_of(l, c, destroy);
-	wl_list_remove(&c->map.link);
-	wl_list_remove(&c->unmap.link);
-	wl_list_remove(&c->commit.link);
-	wl_list_remove(&c->configure.link);
-	wl_list_remove(&c->destroy.link);
-	wl_list_remove(&c->fullscreen_req.link);
-	wl_list_remove(&c->maximize_req.link);
-	wl_list_remove(&c->appid.link);
-	wl_list_remove(&c->title.link);
-	wl_list_remove(&c->link);
-	wl_list_remove(&c->flink);
+	UNLISTEN(&c->map, &c->unmap, &c->commit, &c->configure, &c->destroy,
+		&c->fullscreen_req, &c->maximize_req, &c->appid, &c->title);
 	if (c->deco) /* a crashed client's toplevel can go first */
 		decodestroy(&c->deco_destroy, NULL);
 	c->xdg->base->data = NULL;
@@ -994,9 +982,7 @@ popupdestroy(struct wl_listener *l, void *data)
 {
 	Popup *pp = wl_container_of(l, pp, destroy);
 	pp->p->base->data = NULL; /* the tree may go with its parent's */
-	wl_list_remove(&pp->commit.link);
-	wl_list_remove(&pp->reposition.link);
-	wl_list_remove(&pp->destroy.link);
+	UNLISTEN(&pp->commit, &pp->reposition, &pp->destroy);
 	free(pp);
 }
 
@@ -1099,10 +1085,7 @@ static void
 layerdestroynotify(struct wl_listener *lst, void *data)
 {
 	LayerSurface *l = wl_container_of(lst, l, destroy);
-	wl_list_remove(&l->map.link);
-	wl_list_remove(&l->unmap.link);
-	wl_list_remove(&l->commit.link);
-	wl_list_remove(&l->destroy.link);
+	UNLISTEN(&l->map, &l->unmap, &l->commit, &l->destroy);
 	wl_list_remove(&l->link);
 	if (focuslayer == l)
 		focuslayer = NULL;
@@ -1166,9 +1149,7 @@ checklocked(void)
 static void
 endlock(struct wl_listener *l, void *data)
 {
-	wl_list_remove(&lock_newsurf.link);
-	wl_list_remove(&lock_unlock.link);
-	wl_list_remove(&lock_destroy.link);
+	UNLISTEN(&lock_newsurf, &lock_unlock, &lock_destroy);
 	curlock = NULL;
 	lockpending = 0;
 }
@@ -1553,7 +1534,7 @@ focusstep(const Arg *arg)
 {
 	Client *c = selclient(), *n;
 
-	if (c && (n = adjacent(c, arg->i) ? adjacent(c, arg->i) : farthest(c, -arg->i)) != c) /* else wrap */
+	if (c && ((n = adjacent(c, arg->i)) || (n = farthest(c, -arg->i)) != c)) /* else wrap */
 		focus(n);
 }
 
@@ -1896,9 +1877,7 @@ static void
 keyboarddestroy(struct wl_listener *l, void *data)
 {
 	Keyboard *k = wl_container_of(l, k, destroy);
-	wl_list_remove(&k->modifiers.link);
-	wl_list_remove(&k->key.link);
-	wl_list_remove(&k->destroy.link);
+	UNLISTEN(&k->modifiers, &k->key, &k->destroy);
 	nkeyboards--;
 	free(k);
 	setcaps();
@@ -2103,15 +2082,15 @@ buttonpress(struct wl_listener *l, void *data)
 	uint32_t bit = 1u << (ev->button & 31);
 	int woke = wake();
 	struct wlr_surface *s;
+	Monitor *m = resizing;
 
 	if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED) {
 		if (swallowed & bit) {
 			swallowed &= ~bit;
-			if (resizing) { /* re-enter, so the surface below sets its cursor again */
-				arrange(resizing); /* the hidden halves too */
-				resizing = NULL;
+			if (m) { /* re-enter, so the surface below sets its cursor again */
+				resizing = NULL; /* first, for the hidden halves to be sized too */
 				wlr_seat_pointer_notify_clear_focus(seat);
-				motionnotify(0);
+				arrange(m);
 			}
 			return;
 		}
@@ -2383,9 +2362,7 @@ outputdestroy(struct wl_listener *l, void *data)
 	}
 	if (resizing == m)
 		resizing = NULL;
-	wl_list_remove(&m->frame.link);
-	wl_list_remove(&m->request_state.link);
-	wl_list_remove(&m->destroy.link);
+	UNLISTEN(&m->frame, &m->request_state, &m->destroy);
 	wl_list_remove(&m->link);
 	for (i = 0; i < NWS; i++)
 		wlr_ext_workspace_handle_v1_destroy(m->wsh[i]);
@@ -2539,12 +2516,6 @@ setup(void)
 	wlr_scene_node_set_enabled(&lockbg->node, false);
 	output_layout = wlr_output_layout_create(dpy);
 	scene_layout = wlr_scene_attach_output_layout(scene, output_layout);
-	wl_list_init(&mons);
-	wl_list_init(&parked);
-	wl_list_init(&clients);
-	wl_list_init(&fstack);
-	wl_list_init(&dialogs);
-	wl_list_init(&layersurfs);
 	toplevelmgr = wlr_foreign_toplevel_manager_v1_create(dpy);
 	wsmgr = wlr_ext_workspace_manager_v1_create(dpy, 1);
 	LISTEN_STATIC(&wsmgr->events.commit, wscommit);
