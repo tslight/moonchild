@@ -1,7 +1,3 @@
-#+HTML: <p align="center"><img src="https://capsule-render.vercel.app/api?type=waving&color=0:140a2e,55:3a1f86,100:e2a91b&height=120&section=header&text=Moonchild&fontSize=56&fontColor=fff1a8&fontAlignY=40&animation=fadeIn" alt="Moonchild" width="100%"></p>
-#+HTML: <p align="center"><img src="assets/moonchild.gif" width="100%" alt="a crescent moon rising over Fantastica, stars twinkling, one of them falling"></p>
-#+HTML: <p align="center"><img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&size=15&pause=1400&color=D16DFF&center=true&vCenter=true&width=640&lines=sick+of+fanta+suckless+scrolling+butterfly+kiosk;built+on+w(obb)l(y)roots;monocle+first.+a+split+if+you+must.;small,+simple,+opinionated,+paradoxical;keeping+the+Black+Lodge+at+bay.+93." alt="small, simple, opinionated, paradoxical"></p>
-
 * A Prologue
 
 Sick of Fanta Suckless Scrolling Butterfly Kiosk, built on w(obb)l(y)roots...
