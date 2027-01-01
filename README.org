@@ -96,21 +96,3 @@ managers:
 =nix build= builds it from a checkout, and =nix flake check= boots a NixOS
 VM with the module, logged straight into moonchild, with its bar.
 
-* Manual
-
-=man moonchild= has all of it: the keybindings, pointer and touchpad,
-commands, locking and idle, and what's set in =config.h=. =make install= puts it
-there; =man -l moonchild.1= reads it before then.
-
-* Testing
-
-#+begin_src sh
-  make test
-#+end_src
-
-builds moonchild with the address and undefined behaviour sanitizers, with
-nothing autostarted, and runs it headless in a private runtime folder. A small
-Wayland client then drives it the way bars and lockers do: workspaces, focus,
-fullscreen, closing windows, a bar's reserved space, previews, and locking;
-the commands above move and split windows. Nothing touches your session. CI runs the same tests, and ivory's, before any package
-is published.
